@@ -1,0 +1,17 @@
+namespace LanVoice.Core.Audio;
+
+public static class AudioConstants
+{
+    public const int SampleRate = 48000;
+    public const int Channels = 1;
+    public const int FrameMs = 20;
+    public const int FrameSamples = SampleRate * FrameMs / 1000; // 960
+    public const int OpusBitrate = 32000;
+    public const int DefaultPort = 7777;
+    public const int MaxUdpPacketBytes = 1500;
+    public const int VoiceHeaderBytes = 16;
+    public const int MaxOpusPayloadBytes = 1400;
+    public const int MaxControlFrameBytes = 65536;
+    public const int ProtocolVersion = 1;
+    public const ushort VoicePacketMagic = 0x4C56; // "LV"
+}
