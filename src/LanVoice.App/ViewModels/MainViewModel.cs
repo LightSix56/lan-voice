@@ -1,0 +1,531 @@
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.CompilerServices;
+using System.Windows;
+using System.Windows.Threading;
+using LanVoice.App.Audio;
+using LanVoice.Core.Audio;
+using LanVoice.Core.Network;
+using LanVoice.Core.Session;
+using LanVoice.Core.Storage;
+
+namespace LanVoice.App.ViewModels;
+
+public sealed class ParticipantViewItem : INotifyPropertyChanged
+{
+    private readonly Action<ushort, float> _onVolumeChanged;
+    private float _volumePercent;
+    private bool _isSpeaking;
+    private bool _isMuted;
+
+    public ParticipantViewItem(ParticipantSnapshot snapshot, bool isLocal, Action<ushort, float> onVolumeChanged)
+    {
+        PeerId = snapshot.PeerId;
+        Nickname = snapshot.Nickname;
+        IsHost = snapshot.IsHost;
+        IsLocal = isLocal;
+        _isMuted = snapshot.IsMuted;
+        _isSpeaking = snapshot.IsSpeaking;
+        _volumePercent = snapshot.Volume * 100f;
+        _onVolumeChanged = onVolumeChanged;
+    }
+
+    public ushort PeerId { get; }
+    public string Nickname { get; }
+    public bool IsHost { get; }
+    public bool IsLocal { get; }
+    public bool CanAdjustVolume => !IsLocal;
+    public string RoleLabel => IsLocal ? "(Вы)" : IsHost ? "(Хост)" : "";
+
+    public bool IsSpeaking
+    {
+        get => _isSpeaking;
+        set { if (_isSpeaking != value) { _isSpeaking = value; OnPropertyChanged(); } }
+    }
+
+    public bool IsMuted
+    {
+        get => _isMuted;
+        set { if (_isMuted != value) { _isMuted = value; OnPropertyChanged(); } }
+    }
+
+    public float VolumePercent
+    {
+        get => _volumePercent;
+        set
+        {
+            float clamped = Math.Clamp(value, 0f, 200f);
+            if (Math.Abs(_volumePercent - clamped) > 0.1f)
+            {
+                _volumePercent = clamped;
+                _onVolumeChanged(PeerId, clamped / 100f);
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(VolumeLabel));
+            }
+        }
+    }
+
+    public string VolumeLabel => $"{Math.Round(_volumePercent)}%";
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+    private void OnPropertyChanged([CallerMemberName] string? name = null) =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+}
+
+public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
+{
+    private readonly Dispatcher _dispatcher;
+    private readonly DispatcherTimer _uiTimer;
+    private readonly AppSettings _settings;
+    private readonly VoiceClient _voiceClient = new();
+    private readonly WasapiAudioEngine _audioEngine;
+    private RoomServer? _roomServer;
+
+    private NetworkEndpointOption? _selectedInterface;
+    private AudioDeviceItem? _selectedInputDevice;
+    private AudioDeviceItem? _selectedOutputDevice;
+    private string _nickname;
+    private string _hostAddressInput;
+    private string _portInput;
+    private bool _isHostTab = true;
+    private bool _isInRoom;
+    private bool _isBusy;
+    private string _roomBadgeText = "";
+    private string _copyAddressText = "";
+    private string _statusMessage = "Готов к подключению";
+    private bool _showRadminWarning;
+    private double _micLevelPercent;
+    private int _vadThresholdPercent;
+    private bool _isMuted;
+    private bool _isDeafened;
+
+    public MainViewModel(Dispatcher dispatcher)
+    {
+        _dispatcher = dispatcher;
+        _settings = AppSettingsStore.Load();
+        _nickname = _settings.Nickname;
+        _hostAddressInput = _settings.LastHostAddress;
+        _portInput = _settings.Port.ToString();
+        _vadThresholdPercent = _settings.VadThresholdPercent;
+        _voiceClient.VadThresholdPercent = _vadThresholdPercent;
+
+        _voiceClient.ParticipantsChanged += () => _dispatcher.BeginInvoke(RefreshParticipants);
+        _voiceClient.RttUpdated += rtt => _dispatcher.BeginInvoke(() => UpdateRoomBanner(rtt));
+        _voiceClient.Disconnected += reason => _ = _dispatcher.InvokeAsync(async () => await HandleUnexpectedDisconnectAsync(reason));
+
+        _audioEngine = new WasapiAudioEngine(
+            frame => _voiceClient.SubmitCaptureFrame(frame),
+            frame => _voiceClient.ReadMixedOutputFrame(frame),
+            err => _dispatcher.BeginInvoke(() => StatusMessage = err));
+
+        RefreshInterfaces();
+        RefreshAudioDevices();
+
+        _audioEngine.StartInput(_selectedInputDevice?.Id);
+        _audioEngine.StartOutput(_selectedOutputDevice?.Id);
+
+        _uiTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+        _uiTimer.Tick += (_, _) =>
+        {
+            MicLevelPercent = _voiceClient.LocalMicLevelPercent;
+            if (_isInRoom)
+                RefreshParticipantSpeakingStates();
+        };
+        _uiTimer.Start();
+    }
+
+    public ObservableCollection<NetworkEndpointOption> Interfaces { get; } = [];
+    public ObservableCollection<AudioDeviceItem> InputDevices { get; } = [];
+    public ObservableCollection<AudioDeviceItem> OutputDevices { get; } = [];
+    public ObservableCollection<ParticipantViewItem> Participants { get; } = [];
+
+    public NetworkEndpointOption? SelectedInterface
+    {
+        get => _selectedInterface;
+        set { _selectedInterface = value; OnPropertyChanged(); }
+    }
+
+    public AudioDeviceItem? SelectedInputDevice
+    {
+        get => _selectedInputDevice;
+        set
+        {
+            if (_selectedInputDevice?.Id == value?.Id) return;
+            _selectedInputDevice = value;
+            _settings.InputDeviceId = value?.Id;
+            SaveSettings();
+            _audioEngine.StartInput(value?.Id);
+            OnPropertyChanged();
+        }
+    }
+
+    public AudioDeviceItem? SelectedOutputDevice
+    {
+        get => _selectedOutputDevice;
+        set
+        {
+            if (_selectedOutputDevice?.Id == value?.Id) return;
+            _selectedOutputDevice = value;
+            _settings.OutputDeviceId = value?.Id;
+            SaveSettings();
+            _audioEngine.StartOutput(value?.Id);
+            OnPropertyChanged();
+        }
+    }
+
+    public string Nickname
+    {
+        get => _nickname;
+        set { _nickname = value; _settings.Nickname = value; SaveSettings(); OnPropertyChanged(); }
+    }
+
+    public string HostAddressInput
+    {
+        get => _hostAddressInput;
+        set { _hostAddressInput = value; _settings.LastHostAddress = value; SaveSettings(); OnPropertyChanged(); }
+    }
+
+    public string PortInput
+    {
+        get => _portInput;
+        set { _portInput = value; OnPropertyChanged(); }
+    }
+
+    public bool IsHostTab
+    {
+        get => _isHostTab;
+        set { _isHostTab = value; OnPropertyChanged(); OnPropertyChanged(nameof(IsJoinTab)); }
+    }
+
+    public bool IsJoinTab => !_isHostTab;
+
+    public bool IsInRoom
+    {
+        get => _isInRoom;
+        private set { _isInRoom = value; OnPropertyChanged(); OnPropertyChanged(nameof(IsNotInRoom)); }
+    }
+
+    public bool IsNotInRoom => !_isInRoom;
+
+    public bool IsBusy
+    {
+        get => _isBusy;
+        private set { _isBusy = value; OnPropertyChanged(); }
+    }
+
+    public string RoomBadgeText
+    {
+        get => _roomBadgeText;
+        private set { _roomBadgeText = value; OnPropertyChanged(); }
+    }
+
+    public string CopyAddressText
+    {
+        get => _copyAddressText;
+        private set { _copyAddressText = value; OnPropertyChanged(); OnPropertyChanged(nameof(HasCopyAddress)); }
+    }
+
+    public bool HasCopyAddress => !string.IsNullOrEmpty(_copyAddressText);
+
+    public string StatusMessage
+    {
+        get => _statusMessage;
+        private set { _statusMessage = value; OnPropertyChanged(); }
+    }
+
+    public bool ShowRadminWarning
+    {
+        get => _showRadminWarning;
+        private set { _showRadminWarning = value; OnPropertyChanged(); }
+    }
+
+    public double MicLevelPercent
+    {
+        get => _micLevelPercent;
+        private set { _micLevelPercent = value; OnPropertyChanged(); }
+    }
+
+    public int VadThresholdPercent
+    {
+        get => _vadThresholdPercent;
+        set
+        {
+            int clamped = Math.Clamp(value, 0, 100);
+            _vadThresholdPercent = clamped;
+            _voiceClient.VadThresholdPercent = clamped;
+            _settings.VadThresholdPercent = clamped;
+            SaveSettings();
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(VadThresholdLabel));
+        }
+    }
+
+    public string VadThresholdLabel => $"Порог VAD: {_vadThresholdPercent}%";
+
+    public bool IsMuted
+    {
+        get => _isMuted;
+        private set { _isMuted = value; OnPropertyChanged(); OnPropertyChanged(nameof(MuteButtonText)); }
+    }
+
+    public bool IsDeafened
+    {
+        get => _isDeafened;
+        private set { _isDeafened = value; OnPropertyChanged(); OnPropertyChanged(nameof(DeafenButtonText)); }
+    }
+
+    public string MuteButtonText => IsMuted ? "Микрофон выкл." : "Микрофон вкл.";
+    public string DeafenButtonText => IsDeafened ? "Звук выкл." : "Звук вкл.";
+
+    public void RefreshInterfaces()
+    {
+        var result = InterfaceSelector.DiscoverSystemInterfaces();
+        Interfaces.Clear();
+        foreach (var opt in result.Options)
+            Interfaces.Add(opt);
+
+        SelectedInterface = result.Recommended;
+        ShowRadminWarning = !result.IsRadminDetected;
+        if (!result.IsRadminDetected)
+            StatusMessage = "Radmin VPN не обнаружен — запустите Radmin или выберите интерфейс вручную.";
+        else
+            StatusMessage = $"Выбран Radmin VPN ({result.Recommended.Address})";
+    }
+
+    public void RefreshAudioDevices()
+    {
+        var (inputs, outputs) = WasapiAudioEngine.EnumerateDevices();
+        InputDevices.Clear();
+        foreach (var d in inputs) InputDevices.Add(d);
+
+        OutputDevices.Clear();
+        foreach (var d in outputs) OutputDevices.Add(d);
+
+        _selectedInputDevice = inputs.FirstOrDefault(d => d.Id == _settings.InputDeviceId) ?? inputs.FirstOrDefault();
+        _selectedOutputDevice = outputs.FirstOrDefault(d => d.Id == _settings.OutputDeviceId) ?? outputs.FirstOrDefault();
+        OnPropertyChanged(nameof(SelectedInputDevice));
+        OnPropertyChanged(nameof(SelectedOutputDevice));
+    }
+
+    public async Task CreateRoomAsync()
+    {
+        if (IsInRoom || IsBusy) return;
+        if (SelectedInterface == null)
+        {
+            StatusMessage = "Выберите сетевой интерфейс.";
+            return;
+        }
+        if (!int.TryParse(PortInput.Trim(), out int port) || port < 1024 || port > 65535)
+        {
+            StatusMessage = "Укажите корректный порт (1024–65535).";
+            return;
+        }
+
+        IsBusy = true;
+        try
+        {
+            _settings.Port = port;
+            SaveSettings();
+
+            _roomServer = new RoomServer(SelectedInterface.Address, port);
+            await _roomServer.StartAsync();
+            await _voiceClient.ConnectLocalAsync(_roomServer, Nickname);
+
+            string addr = $"{SelectedInterface.Address}:{_roomServer.BoundPort}";
+            CopyAddressText = addr;
+            RoomBadgeText = $"Комната создана: {addr}";
+            IsInRoom = true;
+            StatusMessage = "Комната активна. Отправьте IP другу.";
+        }
+        catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
+        {
+            StatusMessage = $"Порт {port} уже занят — укажите другой порт.";
+            await CleanupRoomAsync();
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"Не удалось создать комнату: {ex.Message}";
+            await CleanupRoomAsync();
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
+
+    public async Task JoinRoomAsync()
+    {
+        if (IsInRoom || IsBusy) return;
+        if (SelectedInterface == null)
+        {
+            StatusMessage = "Выберите сетевой интерфейс.";
+            return;
+        }
+        if (!TryParseHostPort(HostAddressInput, AudioConstants.DefaultPort, out var hostIp, out int port))
+        {
+            StatusMessage = "Введите корректный IP хоста (например, 26.14.55.12 или 26.14.55.12:7777).";
+            return;
+        }
+
+        IsBusy = true;
+        StatusMessage = $"Подключение к {hostIp}:{port}...";
+        try
+        {
+            await _voiceClient.ConnectRemoteAsync(SelectedInterface.Address, hostIp!, port, Nickname);
+            CopyAddressText = "";
+            RoomBadgeText = $"Подключено к {hostIp}:{port} (пинг: 0 мс)";
+            IsInRoom = true;
+            StatusMessage = "Связь установлена.";
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"Ошибка подключения: {ex.Message}";
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
+
+    public async Task LeaveRoomAsync()
+    {
+        IsBusy = true;
+        try
+        {
+            await CleanupRoomAsync();
+            StatusMessage = "Вы вышли из комнаты.";
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
+
+    public async Task ToggleMuteAsync()
+    {
+        bool next = !IsMuted;
+        await _voiceClient.SetMutedAsync(next);
+        IsMuted = next;
+    }
+
+    public void ToggleDeafen()
+    {
+        bool next = !IsDeafened;
+        _voiceClient.SetDeafened(next);
+        IsDeafened = next;
+    }
+
+    public void CopyHostAddress()
+    {
+        if (string.IsNullOrEmpty(CopyAddressText)) return;
+        Clipboard.SetText(CopyAddressText);
+        StatusMessage = $"Адрес {CopyAddressText} скопирован.";
+    }
+
+    private async Task HandleUnexpectedDisconnectAsync(string reason)
+    {
+        await CleanupRoomAsync();
+        StatusMessage = reason;
+    }
+
+    private async Task CleanupRoomAsync()
+    {
+        await _voiceClient.DisconnectAsync();
+        if (_roomServer != null)
+        {
+            await _roomServer.DisposeAsync();
+            _roomServer = null;
+        }
+
+        IsInRoom = false;
+        CopyAddressText = "";
+        RoomBadgeText = "";
+        if (_dispatcher.CheckAccess())
+            Participants.Clear();
+    }
+
+    private void RefreshParticipants()
+    {
+        var snapshots = _voiceClient.GetParticipants();
+        var byId = snapshots.ToDictionary(s => s.PeerId);
+
+        for (int i = Participants.Count - 1; i >= 0; i--)
+        {
+            if (!byId.ContainsKey(Participants[i].PeerId))
+                Participants.RemoveAt(i);
+        }
+
+        foreach (var snap in snapshots)
+        {
+            var existing = Participants.FirstOrDefault(p => p.PeerId == snap.PeerId);
+            if (existing != null)
+            {
+                existing.IsMuted = snap.IsMuted;
+                existing.IsSpeaking = snap.IsSpeaking;
+            }
+            else
+            {
+                Participants.Add(new ParticipantViewItem(
+                    snap,
+                    snap.PeerId == _voiceClient.LocalPeerId,
+                    (id, vol) => _voiceClient.SetPeerVolume(id, vol)));
+            }
+        }
+    }
+
+    private void RefreshParticipantSpeakingStates()
+    {
+        var snapshots = _voiceClient.GetParticipants();
+        foreach (var snap in snapshots)
+        {
+            var item = Participants.FirstOrDefault(p => p.PeerId == snap.PeerId);
+            if (item != null)
+            {
+                item.IsSpeaking = snap.IsSpeaking;
+                item.IsMuted = snap.IsMuted;
+            }
+        }
+    }
+
+    private void UpdateRoomBanner(int rtt)
+    {
+        if (_roomServer == null && IsInRoom)
+            RoomBadgeText = $"Подключено к {HostAddressInput.Trim()} (пинг: {rtt} мс)";
+    }
+
+    private static bool TryParseHostPort(string raw, int defaultPort, out IPAddress? ip, out int port)
+    {
+        ip = null;
+        port = defaultPort;
+        string trimmed = raw.Trim();
+        if (string.IsNullOrEmpty(trimmed)) return false;
+
+        int colon = trimmed.LastIndexOf(':');
+        if (colon > 0)
+        {
+            string ipPart = trimmed[..colon];
+            string portPart = trimmed[(colon + 1)..];
+            if (!int.TryParse(portPart, out port) || port < 1 || port > 65535)
+                return false;
+            return IPAddress.TryParse(ipPart, out ip);
+        }
+
+        return IPAddress.TryParse(trimmed, out ip);
+    }
+
+    private void SaveSettings() => AppSettingsStore.Save(_settings);
+
+    public async ValueTask DisposeAsync()
+    {
+        _uiTimer.Stop();
+        _audioEngine.Dispose();
+        await CleanupRoomAsync();
+        await _voiceClient.DisposeAsync();
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+    private void OnPropertyChanged([CallerMemberName] string? name = null) =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+}

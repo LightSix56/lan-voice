@@ -1,0 +1,51 @@
+using System.Text.Json;
+using LanVoice.Core.Audio;
+
+namespace LanVoice.Core.Storage;
+
+public sealed class AppSettings
+{
+    public string Nickname { get; set; } = Environment.UserName;
+    public string LastHostAddress { get; set; } = "";
+    public int Port { get; set; } = AudioConstants.DefaultPort;
+    public string? InputDeviceId { get; set; }
+    public string? OutputDeviceId { get; set; }
+    public int VadThresholdPercent { get; set; } = 15;
+}
+
+public static class AppSettingsStore
+{
+    private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+
+    public static string DefaultPath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        "LanVoice",
+        "settings.json");
+
+    public static AppSettings Load(string? path = null)
+    {
+        string target = path ?? DefaultPath;
+        try
+        {
+            if (!File.Exists(target))
+                return new AppSettings();
+
+            string json = File.ReadAllText(target);
+            return JsonSerializer.Deserialize<AppSettings>(json) ?? new AppSettings();
+        }
+        catch
+        {
+            return new AppSettings();
+        }
+    }
+
+    public static void Save(AppSettings settings, string? path = null)
+    {
+        string target = path ?? DefaultPath;
+        string? dir = Path.GetDirectoryName(target);
+        if (!string.IsNullOrEmpty(dir))
+            Directory.CreateDirectory(dir);
+
+        File.WriteAllText(target, JsonSerializer.Serialize(settings, JsonOptions));
+    }
+}
