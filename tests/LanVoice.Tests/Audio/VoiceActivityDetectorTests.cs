@@ -32,4 +32,40 @@ public class VoiceActivityDetectorTests
         float[] speech = Enumerable.Repeat(0.3f, AudioConstants.FrameSamples).ToArray();
         Assert.False(vadMax.ProcessFrame(speech));
     }
+
+    [Fact]
+    public void Reset_ClearsHangoverLastLevelAndIsActiveTransitionsAccurately()
+    {
+        var vad = new VoiceActivityDetector(thresholdPercent: 20, hangoverFrames: 2);
+        float[] loud = Enumerable.Repeat(0.25f, AudioConstants.FrameSamples).ToArray();
+        float[] silence = new float[AudioConstants.FrameSamples];
+
+        Assert.False(vad.IsActive);
+        Assert.Equal(0f, vad.LastLevelPercent);
+
+        Assert.True(vad.ProcessFrame(loud));
+        Assert.True(vad.IsActive);
+        Assert.True(vad.LastLevelPercent > 20f);
+
+        // Hangover frame 1 keeps IsActive true
+        Assert.True(vad.ProcessFrame(silence));
+        Assert.True(vad.IsActive);
+
+        // Reset clears hangover and LastLevelPercent immediately
+        vad.Reset();
+        Assert.False(vad.IsActive);
+        Assert.Equal(0f, vad.LastLevelPercent);
+        Assert.False(vad.ProcessFrame(silence));
+        Assert.False(vad.IsActive);
+
+        // Full hangover expiration transitions IsActive back to false
+        Assert.True(vad.ProcessFrame(loud));
+        Assert.True(vad.IsActive);
+        Assert.True(vad.ProcessFrame(silence));
+        Assert.True(vad.IsActive);
+        Assert.True(vad.ProcessFrame(silence));
+        Assert.True(vad.IsActive);
+        Assert.False(vad.ProcessFrame(silence));
+        Assert.False(vad.IsActive);
+    }
 }

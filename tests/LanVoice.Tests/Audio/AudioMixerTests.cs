@@ -17,7 +17,7 @@ public class AudioMixerTests
             new MixerInput(b, 2.0f) // 0.6 + 1.2 = 1.8 -> soft limited < 1.0
         ]);
 
-        Assert.InRange(output[0], 0.8f, 0.9999f);
+        Assert.InRange(output[0], 0.8f, 0.99999f);
     }
 
     [Fact]

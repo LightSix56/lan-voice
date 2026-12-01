@@ -39,7 +39,7 @@ public static class AudioMixer
             return MathF.CopySign(0.9999999f, sample);
 
         float excess = abs - 0.8f;
-        float limited = MathF.Min(0.9999999f, 0.8f + 0.2f * (excess / (0.2f + excess)));
+        float limited = MathF.Min(0.9999999f, 0.8f + 0.2f * MathF.Tanh(excess / 0.2f));
         return MathF.CopySign(limited, sample);
     }
 }

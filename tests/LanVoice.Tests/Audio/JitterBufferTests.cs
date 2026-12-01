@@ -41,4 +41,49 @@ public class JitterBufferTests
         Assert.Equal(JitterPopStatus.Frame, pop.Status);
         Assert.True(pop.Payload![0] >= 5);
     }
+
+    [Fact]
+    public void PopNext_ReturnsMissingWhenGapHasNoFecAndResetsToBufferingAfterFiveMissingFrames()
+    {
+        var jb = new JitterBuffer(prebufferFrames: 2, maxFrames: 8);
+        jb.Push(1, new byte[] { 1 });
+        jb.Push(4, new byte[] { 4 });
+
+        Assert.Equal(JitterPopStatus.Frame, jb.PopNext().Status);   // seq 1, _nextSeq -> 2
+        Assert.Equal(JitterPopStatus.Missing, jb.PopNext().Status); // seq 2 missing, seq 3 not present -> Missing
+        Assert.Equal(JitterPopStatus.MissingWithFec, jb.PopNext().Status); // seq 3 missing, seq 4 present -> MissingWithFec
+        Assert.Equal(JitterPopStatus.Frame, jb.PopNext().Status);   // seq 4, buffer now empty
+
+        // Five consecutive missing pops on empty buffer resets _started -> false (Buffering on 5th)
+        for (int i = 0; i < 4; i++)
+            Assert.Equal(JitterPopStatus.Missing, jb.PopNext().Status);
+
+        Assert.Equal(JitterPopStatus.Buffering, jb.PopNext().Status);
+
+        // Must prebuffer 2 frames again before playing
+        jb.Push(20, new byte[] { 20 });
+        Assert.Equal(JitterPopStatus.Buffering, jb.PopNext().Status);
+        jb.Push(21, new byte[] { 21 });
+        var resumed = jb.PopNext();
+        Assert.Equal(JitterPopStatus.Frame, resumed.Status);
+        Assert.Equal(new byte[] { 20 }, resumed.Payload);
+    }
+
+    [Fact]
+    public void Push_DropsLatePacketsAndResetClearsState()
+    {
+        var jb = new JitterBuffer(prebufferFrames: 2, maxFrames: 8);
+        jb.Push(10, new byte[] { 10 });
+        jb.Push(11, new byte[] { 11 });
+
+        Assert.Equal(JitterPopStatus.Frame, jb.PopNext().Status); // pops 10, _nextSeq = 11
+
+        // Late packet (seq 9 < _nextSeq 11) must be ignored
+        jb.Push(9, new byte[] { 9 });
+        Assert.Equal(1, jb.BufferedCount);
+
+        jb.Reset();
+        Assert.Equal(0, jb.BufferedCount);
+        Assert.Equal(JitterPopStatus.Buffering, jb.PopNext().Status);
+    }
 }
