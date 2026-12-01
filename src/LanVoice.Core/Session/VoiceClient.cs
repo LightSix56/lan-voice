@@ -135,7 +135,7 @@ public sealed class VoiceClient : IAsyncDisposable
         }
 
         _localBridge = server;
-        _localNickname = string.IsNullOrWhiteSpace(nickname) ? "Хост" : nickname.Trim();
+        _localNickname = RoomServer.NormalizeNickname(nickname, "Хост");
         _localIsHost = true;
         _txSequence = 0;
         _txTimestamp = 0;
@@ -165,7 +165,7 @@ public sealed class VoiceClient : IAsyncDisposable
             _disconnectTask = null;
         }
 
-        _localNickname = string.IsNullOrWhiteSpace(nickname) ? "Гость" : nickname.Trim();
+        _localNickname = RoomServer.NormalizeNickname(nickname, "Гость");
         _localIsHost = false;
         _txSequence = 0;
         _txTimestamp = 0;
@@ -248,11 +248,10 @@ public sealed class VoiceClient : IAsyncDisposable
     public void SetDeafened(bool deafened)
     {
         _isDeafened = deafened;
-        if (deafened)
-        {
-            foreach (var peer in _remotePeers.Values)
-                peer.Jitter.Reset();
-        }
+        // Reset on both transitions: frames queued while deafened would otherwise
+        // be played back late, adding latency until the talkspurt ends.
+        foreach (var peer in _remotePeers.Values)
+            peer.Jitter.Reset();
     }
 
     public void SetPeerVolume(ushort peerId, float volume)
@@ -416,7 +415,8 @@ public sealed class VoiceClient : IAsyncDisposable
         if (_remotePeers.TryGetValue(packet.PeerId, out var peer))
         {
             peer.LastVoiceTickMs = _clock.ElapsedMilliseconds;
-            peer.Jitter.Push(packet.Sequence, packet.OpusPayload.Span);
+            if (!_isDeafened)
+                peer.Jitter.Push(packet.Sequence, packet.OpusPayload.Span);
         }
     }
 
@@ -425,13 +425,7 @@ public sealed class VoiceClient : IAsyncDisposable
         switch (msg.Type)
         {
             case ControlMessageType.PeerJoined when msg.Peer != null && msg.Peer.PeerId != LocalPeerId:
-                _remotePeers[msg.Peer.PeerId] = new RemotePeerAudioState
-                {
-                    PeerId = msg.Peer.PeerId,
-                    Nickname = msg.Peer.Nickname,
-                    IsHost = msg.Peer.IsHost,
-                    IsMuted = msg.Peer.IsMuted
-                };
+                UpsertRemotePeer(msg.Peer);
                 ParticipantsChanged?.Invoke();
                 break;
 
@@ -466,14 +460,31 @@ public sealed class VoiceClient : IAsyncDisposable
             if (p.PeerId == LocalPeerId)
                 continue;
 
-            _remotePeers[p.PeerId] = new RemotePeerAudioState
-            {
-                PeerId = p.PeerId,
-                Nickname = p.Nickname,
-                IsHost = p.IsHost,
-                IsMuted = p.IsMuted
-            };
+            UpsertRemotePeer(p);
         }
+    }
+
+    private void UpsertRemotePeer(PeerInfo p)
+    {
+        // A peer may be announced twice (in the JoinAccepted list and by a concurrent PeerJoined):
+        // update the existing state instead of replacing it, so its decoder and jitter buffer survive.
+        if (_remotePeers.TryGetValue(p.PeerId, out var existing))
+        {
+            existing.Nickname = p.Nickname;
+            existing.IsMuted = p.IsMuted;
+            return;
+        }
+
+        var created = new RemotePeerAudioState
+        {
+            PeerId = p.PeerId,
+            Nickname = p.Nickname,
+            IsHost = p.IsHost,
+            IsMuted = p.IsMuted
+        };
+
+        if (!_remotePeers.TryAdd(p.PeerId, created))
+            created.Dispose();
     }
 
     private async Task RemoteTcpLoopAsync(CancellationToken ct)
@@ -513,6 +524,11 @@ public sealed class VoiceClient : IAsyncDisposable
             catch (OperationCanceledException) { break; }
             catch (ObjectDisposedException) { break; }
             catch (SocketException) { continue; }
+
+            // Only the room host relays voice: datagrams from any other source are ignored,
+            // otherwise anyone on the network could inject audio.
+            if (_remoteUdpEndPoint == null || !res.RemoteEndPoint.Equals(_remoteUdpEndPoint))
+                continue;
 
             if (VoicePacketCodec.TryParse(res.Buffer, out var packet))
                 OnVoicePacketReceived(packet);

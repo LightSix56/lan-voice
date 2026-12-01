@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
@@ -9,6 +10,11 @@ namespace LanVoice.Core.Session;
 
 public sealed class RoomServer : ILocalServerBridge, IAsyncDisposable
 {
+    public const int MaxPeers = 16;
+    public const int MaxNicknameLength = 32;
+    private const int MaxPendingHandshakes = 16;
+    private static readonly TimeSpan ControlWriteTimeout = TimeSpan.FromSeconds(2);
+
     private sealed class ConnectedPeer
     {
         public required ushort PeerId { get; init; }
@@ -32,6 +38,7 @@ public sealed class RoomServer : ILocalServerBridge, IAsyncDisposable
     private readonly ConcurrentDictionary<ushort, ConnectedPeer> _peers = new();
     private readonly object _idLock = new();
     private ushort _nextPeerId = 2;
+    private int _pendingHandshakes;
 
     private TcpListener? _tcpListener;
     private UdpClient? _udpClient;
@@ -87,7 +94,7 @@ public sealed class RoomServer : ILocalServerBridge, IAsyncDisposable
         {
             PeerId = 1,
             SessionToken = sessionToken,
-            Nickname = string.IsNullOrWhiteSpace(nickname) ? "Хост" : nickname.Trim(),
+            Nickname = NormalizeNickname(nickname, "Хост"),
             IsHost = true,
             LocalControlSink = onControlMessage,
             LocalVoiceSink = onVoicePacket
@@ -119,9 +126,10 @@ public sealed class RoomServer : ILocalServerBridge, IAsyncDisposable
         if (packet.IsKeepalive)
             return;
 
+        // Session tokens are never forwarded: other peers must not learn them.
         byte[] raw = new byte[AudioConstants.VoiceHeaderBytes + packet.OpusPayload.Length];
-        VoicePacketCodec.Write(raw, 1, packet.SessionToken, packet.Sequence, packet.TimestampSamples, packet.OpusPayload.Span);
-        ForwardVoiceToOthers(senderPeerId: 1, raw, packet);
+        VoicePacketCodec.Write(raw, 1, 0, packet.Sequence, packet.TimestampSamples, packet.OpusPayload.Span);
+        ForwardVoiceToOthers(senderPeerId: 1, raw, packet with { SessionToken = 0 });
     }
 
     public void LeaveLocal()
@@ -143,21 +151,32 @@ public sealed class RoomServer : ILocalServerBridge, IAsyncDisposable
             catch (ObjectDisposedException) { break; }
             catch (SocketException) { break; }
 
+            if (Interlocked.Increment(ref _pendingHandshakes) > MaxPendingHandshakes)
+            {
+                Interlocked.Decrement(ref _pendingHandshakes);
+                client.Dispose();
+                continue;
+            }
+
             client.NoDelay = true;
-            _ = Task.Run(() => HandleTcpClientAsync(client, ct), ct);
+            _ = Task.Run(() => HandleTcpClientAsync(client, ct), CancellationToken.None);
         }
     }
 
     private async Task HandleTcpClientAsync(TcpClient tcp, CancellationToken ct)
     {
         ConnectedPeer? peer = null;
+        bool handshakePending = true;
         try
         {
             await using var stream = tcp.GetStream();
-            using var joinTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            joinTimeout.CancelAfter(TimeSpan.FromSeconds(5));
+            ControlMessage? first;
+            using (var joinTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                joinTimeout.CancelAfter(TimeSpan.FromSeconds(5));
+                first = await ControlFraming.ReadAsync(stream, joinTimeout.Token).ConfigureAwait(false);
+            }
 
-            var first = await ControlFraming.ReadAsync(stream, joinTimeout.Token).ConfigureAwait(false);
             if (first == null || first.Type != ControlMessageType.JoinRequest)
             {
                 await TrySendRejected(stream, "Ожидался запрос входа (JoinRequest).", ct);
@@ -170,30 +189,52 @@ public sealed class RoomServer : ILocalServerBridge, IAsyncDisposable
                 return;
             }
 
-            ushort peerId;
+            // The peer is registered with its write lock already held, so no broadcast
+            // (PeerJoined / PeerMuteChanged / PeerLeft) can reach it before JoinAccepted.
             lock (_idLock)
             {
-                peerId = _nextPeerId++;
+                if (_peers.Count < MaxPeers)
+                {
+                    ushort newId = AllocatePeerIdLocked();
+                    peer = new ConnectedPeer
+                    {
+                        PeerId = newId,
+                        SessionToken = GenerateToken(),
+                        Nickname = NormalizeNickname(first.Nickname, $"Участник {newId}"),
+                        IsHost = false,
+                        Tcp = tcp,
+                        Stream = stream
+                    };
+                    peer.WriteLock.Wait();
+                    _peers[newId] = peer;
+                }
             }
 
-            uint sessionToken = GenerateToken();
-            string nick = string.IsNullOrWhiteSpace(first.Nickname) ? $"Участник {peerId}" : first.Nickname.Trim();
+            Interlocked.Decrement(ref _pendingHandshakes);
+            handshakePending = false;
 
-            peer = new ConnectedPeer
+            if (peer == null)
             {
-                PeerId = peerId,
-                SessionToken = sessionToken,
-                Nickname = nick,
-                IsHost = false,
-                Tcp = tcp,
-                Stream = stream
-            };
+                await TrySendRejected(stream, $"Комната заполнена (максимум {MaxPeers} участников).", ct);
+                return;
+            }
 
-            _peers[peerId] = peer;
+            try
+            {
+                var allPeers = _peers.Values.OrderBy(p => p.PeerId).Select(p => p.ToPeerInfo()).ToList();
+                using var writeTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                writeTimeout.CancelAfter(ControlWriteTimeout);
+                await ControlFraming.WriteAsync(
+                    stream,
+                    ControlMessage.CreateJoinAccepted(peer.PeerId, peer.SessionToken, allPeers),
+                    writeTimeout.Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                peer.WriteLock.Release();
+            }
 
-            var allPeers = _peers.Values.OrderBy(p => p.PeerId).Select(p => p.ToPeerInfo()).ToList();
-            await SendToPeerAsync(peer, ControlMessage.CreateJoinAccepted(peerId, sessionToken, allPeers), ct).ConfigureAwait(false);
-            await BroadcastControlAsync(ControlMessage.CreatePeerJoined(peer.ToPeerInfo()), excludePeerId: peerId).ConfigureAwait(false);
+            await BroadcastControlAsync(ControlMessage.CreatePeerJoined(peer.ToPeerInfo()), excludePeerId: peer.PeerId).ConfigureAwait(false);
 
             while (!ct.IsCancellationRequested)
             {
@@ -223,8 +264,12 @@ public sealed class RoomServer : ILocalServerBridge, IAsyncDisposable
         catch (IOException) { }
         catch (SocketException) { }
         catch (InvalidDataException) { }
+        catch (ObjectDisposedException) { }
         finally
         {
+            if (handshakePending)
+                Interlocked.Decrement(ref _pendingHandshakes);
+
             if (peer != null && _peers.TryRemove(peer.PeerId, out _))
                 await BroadcastControlAsync(ControlMessage.CreatePeerLeft(peer.PeerId), excludePeerId: peer.PeerId).ConfigureAwait(false);
 
@@ -257,7 +302,10 @@ public sealed class RoomServer : ILocalServerBridge, IAsyncDisposable
             if (packet.IsKeepalive)
                 continue;
 
-            ForwardVoiceToOthers(sender.PeerId, result.Buffer, packet);
+            // Strip the sender's session token before forwarding: otherwise any participant
+            // could reuse it to impersonate the sender and redirect its UDP route.
+            BinaryPrimitives.WriteUInt32LittleEndian(result.Buffer.AsSpan(4), 0);
+            ForwardVoiceToOthers(sender.PeerId, result.Buffer, packet with { SessionToken = 0 });
         }
     }
 
@@ -271,7 +319,8 @@ public sealed class RoomServer : ILocalServerBridge, IAsyncDisposable
             var target = kvp.Value;
             if (target.IsHost)
             {
-                target.LocalVoiceSink?.Invoke(parsedPacket);
+                try { target.LocalVoiceSink?.Invoke(parsedPacket); }
+                catch { /* A failing local sink must not stop the UDP receive loop */ }
             }
             else if (target.UdpEndPoint is IPEndPoint ep && _udpClient != null)
             {
@@ -310,55 +359,92 @@ public sealed class RoomServer : ILocalServerBridge, IAsyncDisposable
         }
     }
 
-    private async Task BroadcastControlAsync(ControlMessage message, ushort excludePeerId)
+    private Task BroadcastControlAsync(ControlMessage message, ushort excludePeerId)
     {
-        foreach (var kvp in _peers)
-        {
-            if (kvp.Key == excludePeerId)
-                continue;
-
-            await SendToPeerAsync(kvp.Value, message, _cts?.Token ?? CancellationToken.None).ConfigureAwait(false);
-        }
+        var ct = _cts?.Token ?? CancellationToken.None;
+        var sends = _peers
+            .Where(kvp => kvp.Key != excludePeerId)
+            .Select(kvp => SendToPeerAsync(kvp.Value, message, ct))
+            .ToArray();
+        return Task.WhenAll(sends);
     }
 
     private static async Task SendToPeerAsync(ConnectedPeer peer, ControlMessage message, CancellationToken ct)
     {
         if (peer.IsHost)
         {
-            peer.LocalControlSink?.Invoke(message);
+            try { peer.LocalControlSink?.Invoke(message); }
+            catch { /* A failing local sink must not break the server loops */ }
             return;
         }
 
         if (peer.Stream == null)
             return;
 
+        // A peer that does not drain its socket must not stall everyone else:
+        // on timeout its connection is dropped (a partially written frame is unrecoverable anyway).
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(ControlWriteTimeout);
+
         try
         {
-            await peer.WriteLock.WaitAsync(ct).ConfigureAwait(false);
+            await peer.WriteLock.WaitAsync(timeout.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
+            if (!ct.IsCancellationRequested)
+                peer.Tcp?.Dispose();
             return;
         }
 
         try
         {
-            await ControlFraming.WriteAsync(peer.Stream, message, ct).ConfigureAwait(false);
+            await ControlFraming.WriteAsync(peer.Stream, message, timeout.Token).ConfigureAwait(false);
         }
         catch (IOException) { }
         catch (ObjectDisposedException) { }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException)
+        {
+            if (!ct.IsCancellationRequested)
+                peer.Tcp?.Dispose();
+        }
         finally
         {
             peer.WriteLock.Release();
         }
     }
 
+    private ushort AllocatePeerIdLocked()
+    {
+        // Ids 0 (invalid) and 1 (host) are reserved; ids still in use are skipped after wrap-around.
+        while (true)
+        {
+            ushort id = _nextPeerId;
+            _nextPeerId = _nextPeerId == ushort.MaxValue ? (ushort)2 : (ushort)(_nextPeerId + 1);
+            if (id >= 2 && !_peers.ContainsKey(id))
+                return id;
+        }
+    }
+
+    public static string NormalizeNickname(string? nickname, string fallback)
+    {
+        if (string.IsNullOrWhiteSpace(nickname))
+            return fallback;
+
+        string cleaned = new string(nickname.Where(c => !char.IsControl(c)).ToArray()).Trim();
+        if (cleaned.Length == 0)
+            return fallback;
+
+        return cleaned.Length <= MaxNicknameLength ? cleaned : cleaned[..MaxNicknameLength].TrimEnd();
+    }
+
     private static async Task TrySendRejected(NetworkStream stream, string reason, CancellationToken ct)
     {
         try
         {
-            await ControlFraming.WriteAsync(stream, ControlMessage.CreateJoinRejected(reason), ct).ConfigureAwait(false);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(ControlWriteTimeout);
+            await ControlFraming.WriteAsync(stream, ControlMessage.CreateJoinRejected(reason), timeout.Token).ConfigureAwait(false);
         }
         catch { /* Ignore */ }
     }

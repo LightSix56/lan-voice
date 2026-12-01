@@ -27,6 +27,7 @@ public partial class MainWindow : Window
     {
         base.OnClosing(e);
         DataContext = null;
+        _vm.StopTimersAndFlushSettings();
         Task.Run(() => _vm.DisposeAsync().AsTask()).Wait(TimeSpan.FromSeconds(1));
     }
 }

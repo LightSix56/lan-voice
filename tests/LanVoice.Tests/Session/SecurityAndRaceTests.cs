@@ -1,0 +1,246 @@
+using System.Buffers.Binary;
+using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
+using LanVoice.Core.Audio;
+using LanVoice.Core.Protocol;
+using LanVoice.Core.Session;
+
+namespace LanVoice.Tests.Session;
+
+public class SecurityAndRaceTests
+{
+    private static float[] Tone()
+    {
+        float[] tone = new float[AudioConstants.FrameSamples];
+        for (int i = 0; i < tone.Length; i++)
+            tone[i] = 0.45f * MathF.Sin(2f * MathF.PI * 440f * i / AudioConstants.SampleRate);
+        return tone;
+    }
+
+    private static async Task<(TcpClient Tcp, UdpClient Udp, ushort PeerId, uint Token)> JoinRawAsync(RoomServer server, string nick)
+    {
+        var tcp = new TcpClient();
+        await tcp.ConnectAsync(IPAddress.Loopback, server.BoundPort);
+        var stream = tcp.GetStream();
+        await ControlFraming.WriteAsync(stream, ControlMessage.CreateJoinRequest(nick), default);
+        var accepted = await ControlFraming.ReadAsync(stream, default);
+        Assert.Equal(ControlMessageType.JoinAccepted, accepted!.Type);
+        _ = Task.Run(async () =>
+        {
+            try { while (await ControlFraming.ReadAsync(stream, default) != null) { } }
+            catch { }
+        });
+
+        var udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        byte[] keepalive = new byte[AudioConstants.VoiceHeaderBytes];
+        VoicePacketCodec.Write(keepalive, accepted.PeerId!.Value, accepted.SessionToken!.Value, 0, 0, ReadOnlySpan<byte>.Empty);
+        await udp.SendAsync(keepalive, new IPEndPoint(IPAddress.Loopback, server.BoundPort));
+        return (tcp, udp, accepted.PeerId.Value, accepted.SessionToken.Value);
+    }
+
+    private static async Task<int> DrainAsync(UdpClient udp, int settleMs = 150)
+    {
+        await Task.Delay(settleMs);
+        int count = 0;
+        while (udp.Available > 0)
+        {
+            await udp.ReceiveAsync();
+            count++;
+        }
+        return count;
+    }
+
+    [Fact]
+    public async Task ForwardedVoice_DoesNotLeakSenderToken_AndRouteCannotBeHijacked()
+    {
+        await using var server = new RoomServer(IPAddress.Loopback, port: 0);
+        await server.StartAsync();
+        var serverEp = new IPEndPoint(IPAddress.Loopback, server.BoundPort);
+
+        await using var victim = new VoiceClient();
+        await victim.ConnectRemoteAsync(IPAddress.Loopback, IPAddress.Loopback, server.BoundPort, "Victim");
+        victim.VadThresholdPercent = 5;
+
+        var (tcp, udp, _, _) = await JoinRawAsync(server, "Attacker");
+        using var _tcp = tcp;
+        using var _udp = udp;
+        await Task.Delay(100);
+
+        var tone = Tone();
+        for (int i = 0; i < 5; i++) { victim.SubmitCaptureFrame(tone); await Task.Delay(10); }
+
+        using var rcvCts = new CancellationTokenSource(2000);
+        var got = await udp.ReceiveAsync(rcvCts.Token);
+        Assert.True(VoicePacketCodec.TryParse(got.Buffer, out var forwarded));
+        Assert.Equal(victim.LocalPeerId, forwarded.PeerId);
+        uint forwardedToken = BinaryPrimitives.ReadUInt32LittleEndian(got.Buffer.AsSpan(4));
+        Assert.Equal(0u, forwardedToken);
+
+        // Spoofing the victim with the (zeroed) token must not redirect the victim's route.
+        byte[] spoof = new byte[AudioConstants.VoiceHeaderBytes];
+        VoicePacketCodec.Write(spoof, victim.LocalPeerId, forwardedToken, 0, 0, ReadOnlySpan<byte>.Empty);
+        await udp.SendAsync(spoof, serverEp);
+
+        await using var speaker = new VoiceClient();
+        await speaker.ConnectRemoteAsync(IPAddress.Loopback, IPAddress.Loopback, server.BoundPort, "Speaker");
+        speaker.VadThresholdPercent = 5;
+        await DrainAsync(udp);
+
+        for (int i = 0; i < 5; i++) { speaker.SubmitCaptureFrame(tone); await Task.Delay(10); }
+        int received = await DrainAsync(udp, 250);
+
+        // Attacker gets only its own copy of each frame, not the victim's.
+        Assert.InRange(received, 1, 5);
+    }
+
+    [Fact]
+    public async Task RemoteClient_IgnoresVoiceFromSourcesOtherThanHost()
+    {
+        await using var server = new RoomServer(IPAddress.Loopback, port: 0);
+        await server.StartAsync();
+        await using var host = new VoiceClient();
+        await host.ConnectLocalAsync(server, "Host");
+
+        await using var victim = new VoiceClient();
+        await victim.ConnectRemoteAsync(IPAddress.Loopback, IPAddress.Loopback, server.BoundPort, "Victim");
+
+        var udpField = typeof(VoiceClient).GetField("_udp", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var victimEp = (IPEndPoint)((UdpClient)udpField.GetValue(victim)!).Client.LocalEndPoint!;
+
+        using var codec = new OpusCodec();
+        using var outsider = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        var tone = Tone();
+        byte[] opus = new byte[AudioConstants.MaxOpusPayloadBytes];
+        for (uint s = 0; s < 6; s++)
+        {
+            int n = codec.Encode(tone, opus);
+            byte[] dg = new byte[AudioConstants.VoiceHeaderBytes + n];
+            VoicePacketCodec.Write(dg, 1, 0, s, s * (uint)AudioConstants.FrameSamples, opus.AsSpan(0, n));
+            await outsider.SendAsync(dg, victimEp);
+        }
+        await Task.Delay(150);
+
+        float[] output = new float[AudioConstants.FrameSamples];
+        for (int i = 0; i < 6; i++)
+        {
+            victim.ReadMixedOutputFrame(output);
+            Assert.All(output, x => Assert.Equal(0f, x));
+        }
+    }
+
+    [Fact]
+    public async Task ConcurrentJoins_WhileHostTogglesMute_AllSucceed()
+    {
+        await using var server = new RoomServer(IPAddress.Loopback, port: 0);
+        await server.StartAsync();
+        await using var host = new VoiceClient();
+        await host.ConnectLocalAsync(server, "Host");
+
+        using var stop = new CancellationTokenSource();
+        var toggler = Task.Run(async () =>
+        {
+            bool muted = false;
+            while (!stop.IsCancellationRequested)
+            {
+                muted = !muted;
+                await host.SetMutedAsync(muted);
+            }
+        });
+
+        var errors = new List<string>();
+        try
+        {
+            for (int round = 0; round < 4; round++)
+            {
+                var clients = Enumerable.Range(0, RoomServer.MaxPeers - 1).Select(_ => new VoiceClient()).ToList();
+                await Task.WhenAll(clients.Select(async (c, i) =>
+                {
+                    try { await c.ConnectRemoteAsync(IPAddress.Loopback, IPAddress.Loopback, server.BoundPort, $"C{round}-{i}"); }
+                    catch (Exception ex) { lock (errors) errors.Add(ex.Message); }
+                }));
+                foreach (var c in clients)
+                    await c.DisposeAsync();
+                await Task.Delay(100);
+            }
+        }
+        finally
+        {
+            stop.Cancel();
+            await toggler;
+        }
+
+        Assert.Empty(errors);
+    }
+
+    [Fact]
+    public async Task Join_IsRejectedWhenRoomIsFull()
+    {
+        await using var server = new RoomServer(IPAddress.Loopback, port: 0);
+        await server.StartAsync();
+        await using var host = new VoiceClient();
+        await host.ConnectLocalAsync(server, "Host");
+
+        var clients = new List<VoiceClient>();
+        try
+        {
+            for (int i = 0; i < RoomServer.MaxPeers - 1; i++)
+            {
+                var c = new VoiceClient();
+                clients.Add(c);
+                await c.ConnectRemoteAsync(IPAddress.Loopback, IPAddress.Loopback, server.BoundPort, $"C{i}");
+            }
+
+            await using var extra = new VoiceClient();
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                extra.ConnectRemoteAsync(IPAddress.Loopback, IPAddress.Loopback, server.BoundPort, "Extra"));
+            Assert.Contains("заполнена", ex.Message);
+        }
+        finally
+        {
+            foreach (var c in clients)
+                await c.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task Undeafen_DoesNotPlayBackFramesQueuedWhileDeafened()
+    {
+        await using var server = new RoomServer(IPAddress.Loopback, port: 0);
+        await server.StartAsync();
+        await using var host = new VoiceClient();
+        await host.ConnectLocalAsync(server, "Host");
+        host.VadThresholdPercent = 5;
+
+        await using var listener = new VoiceClient();
+        await listener.ConnectRemoteAsync(IPAddress.Loopback, IPAddress.Loopback, server.BoundPort, "Listener");
+        await Task.Delay(150);
+
+        listener.SetDeafened(true);
+        var tone = Tone();
+        for (int i = 0; i < 10; i++) { host.SubmitCaptureFrame(tone); await Task.Delay(5); }
+        await Task.Delay(150);
+        listener.SetDeafened(false);
+
+        float[] output = new float[AudioConstants.FrameSamples];
+        listener.ReadMixedOutputFrame(output);
+        Assert.All(output, x => Assert.Equal(0f, x));
+    }
+
+    [Theory]
+    [InlineData(null, "Гость")]
+    [InlineData("   ", "Гость")]
+    [InlineData("  Даня  ", "Даня")]
+    [InlineData("a\u0000b\r\nc", "abc")]
+    public void NormalizeNickname_TrimsAndStripsControlChars(string? input, string expected)
+    {
+        Assert.Equal(expected, RoomServer.NormalizeNickname(input, "Гость"));
+    }
+
+    [Fact]
+    public void NormalizeNickname_TruncatesLongNames()
+    {
+        string result = RoomServer.NormalizeNickname(new string('x', 500), "Гость");
+        Assert.Equal(RoomServer.MaxNicknameLength, result.Length);
+    }
+}

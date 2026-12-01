@@ -146,6 +146,7 @@ public sealed class WasapiAudioEngine : IDisposable
     private readonly Action<float[]> _onCaptureFrame;
     private readonly Action<float[]> _onOutputPull;
     private readonly Action<string> _onAudioError;
+    private readonly Action<bool> _onStreamLost;
 
     private CapturePipeline? _capturePipeline;
     private WasapiOut? _wasapiOut;
@@ -154,11 +155,13 @@ public sealed class WasapiAudioEngine : IDisposable
     public WasapiAudioEngine(
         Action<float[]> onCaptureFrame,
         Action<float[]> onOutputPull,
-        Action<string> onAudioError)
+        Action<string> onAudioError,
+        Action<bool> onStreamLost)
     {
         _onCaptureFrame = onCaptureFrame;
         _onOutputPull = onOutputPull;
         _onAudioError = onAudioError;
+        _onStreamLost = onStreamLost;
     }
 
     public static (List<AudioDeviceItem> Inputs, List<AudioDeviceItem> Outputs) EnumerateDevices()
@@ -195,7 +198,13 @@ public sealed class WasapiAudioEngine : IDisposable
                     return;
                 }
 
-                _capturePipeline = new CapturePipeline(device, _onCaptureFrame, _onAudioError);
+                // A stream that stops with an error (device unplugged, format change) is reported
+                // as lost so the owner can reopen it instead of leaving the app silent.
+                _capturePipeline = new CapturePipeline(device, _onCaptureFrame, msg =>
+                {
+                    _onAudioError(msg);
+                    _onStreamLost(true);
+                });
             }
             catch (Exception ex)
             {
@@ -243,7 +252,10 @@ public sealed class WasapiAudioEngine : IDisposable
                 wasapiOut.PlaybackStopped += (_, args) =>
                 {
                     if (args.Exception != null)
+                    {
                         _onAudioError($"Ошибка вывода звука: {args.Exception.Message}");
+                        _onStreamLost(false);
+                    }
                 };
 
                 wasapiOut.Init(provider);

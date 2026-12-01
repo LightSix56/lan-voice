@@ -79,6 +79,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 {
     private readonly Dispatcher _dispatcher;
     private readonly DispatcherTimer _uiTimer;
+    private readonly DispatcherTimer _saveTimer;
+    private readonly DispatcherTimer _audioRestartTimer;
+    private bool _restartInputPending;
+    private bool _restartOutputPending;
     private readonly AppSettings _settings;
     private readonly VoiceClient _voiceClient = new();
     private readonly WasapiAudioEngine _audioEngine;
@@ -112,8 +116,19 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         _nickname = _settings.Nickname;
         _hostAddressInput = _settings.LastHostAddress;
         _portInput = _settings.Port.ToString();
-        _vadThresholdPercent = _settings.VadThresholdPercent;
+        _vadThresholdPercent = Math.Clamp(_settings.VadThresholdPercent, 0, 100);
         _voiceClient.VadThresholdPercent = _vadThresholdPercent;
+
+        // Settings are written once typing/dragging pauses, not on every keystroke or slider tick.
+        _saveTimer = new DispatcherTimer(DispatcherPriority.Background, dispatcher) { Interval = TimeSpan.FromMilliseconds(500) };
+        _saveTimer.Tick += (_, _) =>
+        {
+            _saveTimer.Stop();
+            AppSettingsStore.Save(_settings);
+        };
+
+        _audioRestartTimer = new DispatcherTimer(DispatcherPriority.Normal, dispatcher) { Interval = TimeSpan.FromMilliseconds(1500) };
+        _audioRestartTimer.Tick += (_, _) => RestartLostAudioStreams();
 
         _voiceClient.ParticipantsChanged += () => _dispatcher.BeginInvoke(RefreshParticipants);
         _voiceClient.RttUpdated += rtt => _dispatcher.BeginInvoke(() => UpdateRoomBanner(rtt));
@@ -122,7 +137,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         _audioEngine = new WasapiAudioEngine(
             frame => _voiceClient.SubmitCaptureFrame(frame),
             frame => _voiceClient.ReadMixedOutputFrame(frame),
-            err => _dispatcher.BeginInvoke(() => StatusMessage = err));
+            err => _dispatcher.BeginInvoke(() => StatusMessage = err),
+            isInput => _dispatcher.BeginInvoke(() => ScheduleAudioRestart(isInput)));
 
         RefreshInterfaces();
         RefreshAudioDevices();
@@ -617,14 +633,67 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
     }
 
-    private void SaveSettings() => AppSettingsStore.Save(_settings);
+    private void SaveSettings()
+    {
+        _saveTimer.Stop();
+        _saveTimer.Start();
+    }
+
+    /// <summary>Must be called on the UI thread before disposal (DispatcherTimer is thread-affine).</summary>
+    public void StopTimersAndFlushSettings()
+    {
+        _uiTimer.Stop();
+        _audioRestartTimer.Stop();
+        if (_saveTimer.IsEnabled)
+        {
+            _saveTimer.Stop();
+            AppSettingsStore.Save(_settings);
+        }
+    }
+
+    private void ScheduleAudioRestart(bool isInput)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            return;
+
+        if (isInput)
+            _restartInputPending = true;
+        else
+            _restartOutputPending = true;
+
+        _audioRestartTimer.Stop();
+        _audioRestartTimer.Start();
+    }
+
+    private void RestartLostAudioStreams()
+    {
+        _audioRestartTimer.Stop();
+        if (Volatile.Read(ref _disposed) != 0)
+            return;
+
+        // The selected device may be gone: the engine falls back to the default device.
+        if (_restartInputPending)
+        {
+            _restartInputPending = false;
+            _audioEngine.StartInput(_selectedInputDevice?.Id);
+        }
+
+        if (_restartOutputPending)
+        {
+            _restartOutputPending = false;
+            _audioEngine.StartOutput(_selectedOutputDevice?.Id);
+        }
+
+        StatusMessage = "Аудиоустройство переподключено.";
+    }
 
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
 
-        _uiTimer.Stop();
+        if (_dispatcher.CheckAccess())
+            StopTimersAndFlushSettings();
         _audioEngine.Dispose();
 
         bool lockAcquired = false;
