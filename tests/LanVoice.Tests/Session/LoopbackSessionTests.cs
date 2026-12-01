@@ -117,4 +117,89 @@ public class LoopbackSessionTests
         Assert.False(string.IsNullOrWhiteSpace(reason));
         Assert.False(remoteClient.IsConnected);
     }
+
+    [Fact]
+    public async Task NewlyJoinedSilentPeer_ReportsIsSpeakingFalseImmediately()
+    {
+        await using var server = new RoomServer(IPAddress.Loopback, port: 0);
+        await server.StartAsync();
+
+        await using var hostClient = new VoiceClient();
+        await hostClient.ConnectLocalAsync(server, "HostUser");
+
+        await using var remoteClient = new VoiceClient();
+        await remoteClient.ConnectRemoteAsync(IPAddress.Loopback, IPAddress.Loopback, server.BoundPort, "SilentFriend");
+
+        var deadline = DateTime.UtcNow.AddSeconds(2);
+        while (DateTime.UtcNow < deadline &&
+               (hostClient.GetParticipants().Count < 2 || remoteClient.GetParticipants().Count < 2))
+        {
+            await Task.Delay(5);
+        }
+
+        var remoteSeenByHost = hostClient.GetParticipants().Single(p => p.PeerId == remoteClient.LocalPeerId);
+        var hostSeenByRemote = remoteClient.GetParticipants().Single(p => p.PeerId == hostClient.LocalPeerId);
+
+        Assert.False(remoteSeenByHost.IsSpeaking);
+        Assert.False(hostSeenByRemote.IsSpeaking);
+    }
+
+    [Fact]
+    public async Task CancellingStartAndConnectTokensAfterHandshake_DoesNotDisconnectSession()
+    {
+        using var serverStartCts = new CancellationTokenSource();
+        await using var server = new RoomServer(IPAddress.Loopback, port: 0);
+        await server.StartAsync(serverStartCts.Token);
+
+        await using var hostClient = new VoiceClient();
+        await hostClient.ConnectLocalAsync(server, "HostUser");
+
+        using var clientConnectCts = new CancellationTokenSource();
+        await using var remoteClient = new VoiceClient();
+        bool disconnected = false;
+        remoteClient.Disconnected += _ => disconnected = true;
+
+        await remoteClient.ConnectRemoteAsync(
+            IPAddress.Loopback,
+            IPAddress.Loopback,
+            server.BoundPort,
+            "TokenFriend",
+            clientConnectCts.Token);
+
+        serverStartCts.Cancel();
+        clientConnectCts.Cancel();
+
+        await Task.Delay(150);
+
+        Assert.True(remoteClient.IsConnected);
+        Assert.False(disconnected);
+
+        await remoteClient.SetMutedAsync(true);
+        var deadline = DateTime.UtcNow.AddSeconds(2);
+        while (DateTime.UtcNow < deadline &&
+               !hostClient.GetParticipants().Single(p => p.PeerId == remoteClient.LocalPeerId).IsMuted)
+        {
+            await Task.Delay(20);
+        }
+
+        Assert.True(hostClient.GetParticipants().Single(p => p.PeerId == remoteClient.LocalPeerId).IsMuted);
+    }
+
+    [Fact]
+    public async Task ConcurrentServerStopAndClientDispose_CompletesCleanlyWithoutHangOrException()
+    {
+        for (int i = 0; i < 5; i++)
+        {
+            var server = new RoomServer(IPAddress.Loopback, port: 0);
+            await server.StartAsync();
+
+            var remoteClient = new VoiceClient();
+            await remoteClient.ConnectRemoteAsync(IPAddress.Loopback, IPAddress.Loopback, server.BoundPort, $"RaceFriend{i}");
+
+            var stopTask = Task.Run(() => server.StopAsync());
+            var disposeTask = Task.Run(() => remoteClient.DisposeAsync().AsTask());
+
+            await Task.WhenAll(stopTask, disposeTask).WaitAsync(TimeSpan.FromSeconds(3));
+        }
+    }
 }

@@ -54,6 +54,8 @@ public sealed class RoomServer : ILocalServerBridge, IAsyncDisposable
         if (_cts != null)
             throw new InvalidOperationException("Server already started.");
 
+        ct.ThrowIfCancellationRequested();
+
         _tcpListener = new TcpListener(_bindAddress, _requestedPort);
         _tcpListener.Start();
         BoundPort = ((IPEndPoint)_tcpListener.LocalEndpoint).Port;
@@ -70,7 +72,7 @@ public sealed class RoomServer : ILocalServerBridge, IAsyncDisposable
             throw;
         }
 
-        _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        _cts = new CancellationTokenSource();
         var token = _cts.Token;
         _tcpAcceptLoop = Task.Run(() => AcceptLoopAsync(token), token);
         _udpReceiveLoop = Task.Run(() => UdpReceiveLoopAsync(token), token);

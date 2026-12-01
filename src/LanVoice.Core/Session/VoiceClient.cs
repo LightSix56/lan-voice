@@ -24,7 +24,7 @@ public sealed class VoiceClient : IAsyncDisposable
         public required bool IsHost { get; init; }
         public bool IsMuted { get; set; }
         public float Volume { get; set; } = 1.0f;
-        public long LastVoiceTickMs { get; set; }
+        public long LastVoiceTickMs { get; set; } = -1;
         public JitterBuffer Jitter { get; } = new(prebufferFrames: 2, maxFrames: 8);
         public OpusCodec Decoder { get; } = new();
         public float[] ScratchFrame { get; } = new float[AudioConstants.FrameSamples];
@@ -37,6 +37,7 @@ public sealed class VoiceClient : IAsyncDisposable
     private readonly OpusCodec _encoder = new();
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     private readonly object _encodeLock = new();
+    private readonly object _disconnectSync = new();
     private readonly SemaphoreSlim _tcpWriteLock = new(1, 1);
 
     private ILocalServerBridge? _localBridge;
@@ -48,6 +49,7 @@ public sealed class VoiceClient : IAsyncDisposable
     private Task? _tcpReadTask;
     private Task? _udpReadTask;
     private Task? _keepaliveTask;
+    private Task? _disconnectTask;
 
     private uint _sessionToken;
     private uint _txSequence;
@@ -56,7 +58,6 @@ public sealed class VoiceClient : IAsyncDisposable
     private long _lastUdpSentMs;
     private volatile bool _isConnected;
     private volatile bool _intentionalDisconnect;
-    private int _disconnectState;
     private volatile bool _isMuted;
     private volatile bool _isDeafened;
     private volatile bool _isLocalSpeaking;
@@ -86,7 +87,10 @@ public sealed class VoiceClient : IAsyncDisposable
     {
         EnsureDisconnected();
         _intentionalDisconnect = false;
-        Interlocked.Exchange(ref _disconnectState, 0);
+        lock (_disconnectSync)
+        {
+            _disconnectTask = null;
+        }
 
         _localBridge = server;
         _localNickname = string.IsNullOrWhiteSpace(nickname) ? "Хост" : nickname.Trim();
@@ -114,7 +118,10 @@ public sealed class VoiceClient : IAsyncDisposable
     {
         EnsureDisconnected();
         _intentionalDisconnect = false;
-        Interlocked.Exchange(ref _disconnectState, 0);
+        lock (_disconnectSync)
+        {
+            _disconnectTask = null;
+        }
 
         _localNickname = string.IsNullOrWhiteSpace(nickname) ? "Гость" : nickname.Trim();
         _localIsHost = false;
@@ -160,7 +167,7 @@ public sealed class VoiceClient : IAsyncDisposable
                 SyncPeerList(reply.Peers);
 
             _isConnected = true;
-            _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            _cts = new CancellationTokenSource();
             var token = _cts.Token;
 
             SendUdpKeepalive();
@@ -230,7 +237,7 @@ public sealed class VoiceClient : IAsyncDisposable
 
         foreach (var peer in _remotePeers.Values.OrderBy(p => p.PeerId))
         {
-            bool speaking = !peer.IsMuted && (now - peer.LastVoiceTickMs) < 300;
+            bool speaking = !peer.IsMuted && peer.LastVoiceTickMs >= 0 && (now - peer.LastVoiceTickMs) < 300;
             list.Add(new ParticipantSnapshot(
                 peer.PeerId,
                 peer.Nickname,
@@ -547,11 +554,17 @@ public sealed class VoiceClient : IAsyncDisposable
         await DisconnectInternalAsync(notifyReason: null).ConfigureAwait(false);
     }
 
-    private async Task DisconnectInternalAsync(string? notifyReason)
+    private Task DisconnectInternalAsync(string? notifyReason)
     {
-        if (Interlocked.Exchange(ref _disconnectState, 1) == 1)
-            return;
+        lock (_disconnectSync)
+        {
+            _disconnectTask ??= RunDisconnectAsync(notifyReason);
+            return _disconnectTask;
+        }
+    }
 
+    private async Task RunDisconnectAsync(string? notifyReason)
+    {
         if (!_isConnected && _cts == null && _localBridge == null)
             return;
 
