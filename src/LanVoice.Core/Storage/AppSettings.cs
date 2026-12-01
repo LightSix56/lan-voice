@@ -11,16 +11,18 @@ public sealed class AppSettings
     public string? InputDeviceId { get; set; }
     public string? OutputDeviceId { get; set; }
     public int VadThresholdPercent { get; set; } = 15;
+    public int SharePresetIndex { get; set; }
 }
 
 public static class AppSettingsStore
 {
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
-    public static string DefaultPath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-        "LanVoice",
-        "settings.json");
+    /// <summary>%APPDATA%\LanVoice\settings.json, or the LANVOICE_SETTINGS_PATH override (tests, portable setups).</summary>
+    public static string DefaultPath =>
+        Environment.GetEnvironmentVariable("LANVOICE_SETTINGS_PATH") is { Length: > 0 } custom
+            ? custom
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "LanVoice", "settings.json");
 
     public static AppSettings Load(string? path = null)
     {

@@ -9,6 +9,9 @@ public interface IScreenShareSession : IAsyncDisposable
 {
     bool IsActive { get; }
 
+    /// <summary>True when a frame can be sent right now (lets the capturer skip encoding while the network is busy).</summary>
+    bool IsReadyForFrame { get; }
+
     /// <summary>Completes when the share ends (stopped locally, by the host, or on disconnect).</summary>
     Task Completion { get; }
 
@@ -208,6 +211,7 @@ public sealed partial class VoiceClient
         public LocalScreenShare(ILocalStreamPublisher publisher) => _publisher = publisher;
 
         public bool IsActive => _publisher.IsActive;
+        public bool IsReadyForFrame => _publisher.IsActive;
         public Task Completion => _completion.Task;
 
         public bool TrySendFrame(byte[] jpegFrame)
@@ -252,6 +256,7 @@ public sealed partial class VoiceClient
         }
 
         public bool IsActive => !_completion.Task.IsCompleted;
+        public bool IsReadyForFrame => IsActive && Volatile.Read(ref _sending) == 0;
         public Task Completion => _completion.Task;
 
         public bool TrySendFrame(byte[] jpegFrame)

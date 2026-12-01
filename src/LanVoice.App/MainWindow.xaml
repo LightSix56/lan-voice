@@ -2,7 +2,7 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="LanVoice — Radmin Voice"
-        Width="420" Height="640" MinWidth="380" MinHeight="560"
+        Width="1080" Height="820" MinWidth="860" MinHeight="680"
         Background="#13161C" Foreground="#E9ECF1"
         FontFamily="Segoe UI" WindowStartupLocation="CenterScreen">
     <Window.Resources>
@@ -31,6 +31,12 @@
                 </Setter.Value>
             </Setter>
         </Style>
+        <Style x:Key="SmallButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="Background" Value="#2A303D"/>
+            <Setter Property="Padding" Value="9,3"/>
+            <Setter Property="FontSize" Value="11"/>
+            <Setter Property="Margin" Value="0,0,6,0"/>
+        </Style>
         <Style TargetType="TextBox">
             <Setter Property="Background" Value="#1D222B"/>
             <Setter Property="Foreground" Value="#E9ECF1"/>
@@ -38,6 +44,16 @@
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="Padding" Value="8,6"/>
             <Setter Property="CaretBrush" Value="#E9ECF1"/>
+        </Style>
+        <Style x:Key="ChatText" TargetType="TextBox">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Foreground" Value="#E9ECF1"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Padding" Value="0"/>
+            <Setter Property="IsReadOnly" Value="True"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+            <Setter Property="IsTabStop" Value="False"/>
+            <Setter Property="CaretBrush" Value="Transparent"/>
         </Style>
         <Style TargetType="ComboBox">
             <Setter Property="Padding" Value="8,5"/>
@@ -51,200 +67,414 @@
     </Window.Resources>
 
     <Grid Margin="14">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="*"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-        </Grid.RowDefinitions>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="400"/>
+            <ColumnDefinition Width="*"/>
+        </Grid.ColumnDefinitions>
 
-        <!-- Секция 1: Сеть и подключение -->
-        <Border Grid.Row="0" Background="#1A1E26" CornerRadius="8" Padding="12" Margin="0,0,0,10">
-            <StackPanel>
-                <Grid Margin="0,0,0,8">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="Auto"/>
-                    </Grid.ColumnDefinitions>
-                    <ComboBox Grid.Column="0" ItemsSource="{Binding Interfaces}" SelectedItem="{Binding SelectedInterface}"
-                              DisplayMemberPath="DisplayName" IsEnabled="{Binding IsNotInRoom}" Margin="0,0,6,0"/>
-                    <Button Grid.Column="1" Content="↻" Background="#2A303D" Click="RefreshInterfaces_Click"
-                            IsEnabled="{Binding IsNotInRoom}" ToolTip="Обновить интерфейсы" Padding="10,5"/>
-                </Grid>
+        <!-- ================= Левая колонка: подключение, участники, звук ================= -->
+        <Grid Grid.Column="0">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
 
-                <TextBlock Text="⚠ Radmin VPN не обнаружен — трафик пойдёт по выбранному интерфейсу"
-                           Visibility="{Binding ShowRadminWarning, Converter={StaticResource BoolToVis}}"
-                           Foreground="#F59E0B" FontSize="11" TextWrapping="Wrap" Margin="0,0,0,8"/>
-
-                <Grid Margin="0,0,0,8">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Text="Ник:" VerticalAlignment="Center" Foreground="#9CA3AF" Margin="0,0,8,0"/>
-                    <TextBox Grid.Column="1" Text="{Binding Nickname, UpdateSourceTrigger=PropertyChanged}" IsEnabled="{Binding IsNotInRoom}"/>
-                </Grid>
-
-                <!-- Форма до входа в комнату -->
-                <StackPanel Visibility="{Binding IsNotInRoom, Converter={StaticResource BoolToVis}}">
+            <!-- Секция 1: Сеть и подключение -->
+            <Border Grid.Row="0" Background="#1A1E26" CornerRadius="8" Padding="12" Margin="0,0,0,10">
+                <StackPanel>
                     <Grid Margin="0,0,0,8">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <RadioButton Grid.Column="0" Content="Создать комнату" IsChecked="{Binding IsHostTab}"
-                                     Foreground="#E9ECF1" GroupName="Mode" Margin="0,0,6,0"/>
-                        <RadioButton Grid.Column="1" Content="Подключиться" IsChecked="{Binding IsJoinTab}"
-                                     Foreground="#E9ECF1" GroupName="Mode"/>
-                    </Grid>
-
-                    <!-- Вкладка Хост -->
-                    <Grid Visibility="{Binding IsHostTab, Converter={StaticResource BoolToVis}}">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="80"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Text="Порт:" VerticalAlignment="Center" Foreground="#9CA3AF" Margin="0,0,8,0"/>
-                        <TextBox Grid.Column="1" Text="{Binding PortInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0"/>
-                        <Button Grid.Column="2" Content="Создать комнату" Click="CreateRoom_Click" IsEnabled="{Binding IsNotBusy}"/>
-                    </Grid>
-
-                    <!-- Вкладка Подключение -->
-                    <Grid Visibility="{Binding IsJoinTab, Converter={StaticResource BoolToVis}}">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <TextBox Grid.Column="0" Text="{Binding HostAddressInput, UpdateSourceTrigger=PropertyChanged}"
-                                 ToolTip="Например: 26.142.88.15 или 26.142.88.15:7777" Margin="0,0,8,0"/>
-                        <Button Grid.Column="1" Content="Войти" Click="JoinRoom_Click" IsEnabled="{Binding IsNotBusy}"/>
+                        <ComboBox Grid.Column="0" ItemsSource="{Binding Interfaces}" SelectedItem="{Binding SelectedInterface}"
+                                  DisplayMemberPath="DisplayName" IsEnabled="{Binding IsNotInRoom}" Margin="0,0,6,0"/>
+                        <Button Grid.Column="1" Content="↻" Background="#2A303D" Click="RefreshInterfaces_Click"
+                                IsEnabled="{Binding IsNotInRoom}" ToolTip="Обновить интерфейсы" Padding="10,5"/>
                     </Grid>
+
+                    <TextBlock Text="⚠ Radmin VPN не обнаружен — трафик пойдёт по выбранному интерфейсу"
+                               Visibility="{Binding ShowRadminWarning, Converter={StaticResource BoolToVis}}"
+                               Foreground="#F59E0B" FontSize="11" TextWrapping="Wrap" Margin="0,0,0,8"/>
+
+                    <Grid Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="Ник:" VerticalAlignment="Center" Foreground="#9CA3AF" Margin="0,0,8,0"/>
+                        <TextBox Grid.Column="1" Text="{Binding Nickname, UpdateSourceTrigger=PropertyChanged}" IsEnabled="{Binding IsNotInRoom}"
+                                 MaxLength="32"/>
+                    </Grid>
+
+                    <!-- Форма до входа в комнату -->
+                    <StackPanel Visibility="{Binding IsNotInRoom, Converter={StaticResource BoolToVis}}">
+                        <Grid Margin="0,0,0,8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <RadioButton Grid.Column="0" Content="Создать комнату" IsChecked="{Binding IsHostTab}"
+                                         Foreground="#E9ECF1" GroupName="Mode" Margin="0,0,6,0"/>
+                            <RadioButton Grid.Column="1" Content="Подключиться" IsChecked="{Binding IsJoinTab}"
+                                         Foreground="#E9ECF1" GroupName="Mode"/>
+                        </Grid>
+
+                        <!-- Вкладка Хост -->
+                        <Grid Visibility="{Binding IsHostTab, Converter={StaticResource BoolToVis}}">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="80"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Text="Порт:" VerticalAlignment="Center" Foreground="#9CA3AF" Margin="0,0,8,0"/>
+                            <TextBox Grid.Column="1" Text="{Binding PortInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0"/>
+                            <Button Grid.Column="2" Content="Создать комнату" Click="CreateRoom_Click" IsEnabled="{Binding IsNotBusy}"/>
+                        </Grid>
+
+                        <!-- Вкладка Подключение -->
+                        <Grid Visibility="{Binding IsJoinTab, Converter={StaticResource BoolToVis}}">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBox Grid.Column="0" Text="{Binding HostAddressInput, UpdateSourceTrigger=PropertyChanged}"
+                                     ToolTip="Например: 26.142.88.15 или 26.142.88.15:7777" Margin="0,0,8,0"/>
+                            <Button Grid.Column="1" Content="Войти" Click="JoinRoom_Click" IsEnabled="{Binding IsNotBusy}"/>
+                        </Grid>
+                    </StackPanel>
+
+                    <!-- Плашка активной сессии -->
+                    <StackPanel Visibility="{Binding IsInRoom, Converter={StaticResource BoolToVis}}">
+                        <TextBlock Text="{Binding RoomBadgeText}" FontWeight="SemiBold" Foreground="#34D399" Margin="0,0,0,8"/>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <Button Grid.Column="0" Content="Копировать Radmin IP" Background="#2A303D" Click="CopyAddress_Click"
+                                    Visibility="{Binding HasCopyAddress, Converter={StaticResource BoolToVis}}" Margin="0,0,8,0"/>
+                            <Button Grid.Column="1" Content="Отключиться" Background="#DC2626" Click="LeaveRoom_Click" IsEnabled="{Binding IsNotBusy}"/>
+                        </Grid>
+
+                        <!-- Трансляция экрана -->
+                        <Border Background="#222733" CornerRadius="6" Padding="8" Margin="0,10,0,0">
+                            <StackPanel>
+                                <TextBlock Text="Трансляция экрана" Foreground="#9CA3AF" FontSize="11" Margin="0,0,0,4"/>
+                                <Grid Margin="0,0,0,6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <ComboBox ItemsSource="{Binding Monitors}" SelectedItem="{Binding SelectedMonitor}"
+                                              DisplayMemberPath="DisplayName" IsEnabled="{Binding IsNotSharing}" Margin="0,0,6,0"
+                                              DropDownOpened="Monitors_DropDownOpened" ToolTip="Какой экран показывать"/>
+                                    <ComboBox Grid.Column="1" ItemsSource="{Binding SharePresets}" SelectedItem="{Binding SelectedPreset}"
+                                              DisplayMemberPath="DisplayName" IsEnabled="{Binding IsNotSharing}"
+                                              ToolTip="{Binding SelectedPreset.Hint}"/>
+                                </Grid>
+                                <Button Content="{Binding ShareButtonText}" Click="ToggleShare_Click" IsEnabled="{Binding IsShareEnabled}">
+                                    <Button.Style>
+                                        <Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+                                            <Setter Property="Background" Value="#7C3AED"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding IsSharing}" Value="True">
+                                                    <Setter Property="Background" Value="#DC2626"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </Button.Style>
+                                </Button>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
                 </StackPanel>
+            </Border>
 
-                <!-- Плашка активной сессии -->
-                <StackPanel Visibility="{Binding IsInRoom, Converter={StaticResource BoolToVis}}">
-                    <TextBlock Text="{Binding RoomBadgeText}" FontWeight="SemiBold" Foreground="#34D399" Margin="0,0,0,8"/>
+            <!-- Секция 2: Участники комнаты -->
+            <Border Grid.Row="1" Background="#1A1E26" CornerRadius="8" Padding="12" Margin="0,0,0,10">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <TextBlock Text="Участники" FontWeight="SemiBold" Foreground="#9CA3AF" Margin="0,0,0,8"/>
+                    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+                        <ItemsControl ItemsSource="{Binding Participants}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Border Background="#222733" CornerRadius="6" Padding="8" Margin="0,0,0,6">
+                                        <Grid>
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="Auto"/>
+                                                <RowDefinition Height="Auto"/>
+                                            </Grid.RowDefinitions>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Orientation="Horizontal">
+                                                <Ellipse Width="10" Height="10" Margin="0,0,8,0" VerticalAlignment="Center">
+                                                    <Ellipse.Style>
+                                                        <Style TargetType="Ellipse">
+                                                            <Setter Property="Fill" Value="#4B5563"/>
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding IsSpeaking}" Value="True">
+                                                                    <Setter Property="Fill" Value="#22C55E"/>
+                                                                </DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </Ellipse.Style>
+                                                </Ellipse>
+                                                <TextBlock Text="{Binding Nickname}" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                                <TextBlock Text="{Binding RoleLabel}" Foreground="#9CA3AF" Margin="6,0,0,0" VerticalAlignment="Center"/>
+                                                <TextBlock Text="🔇" Foreground="#EF4444" Margin="8,0,0,0" VerticalAlignment="Center"
+                                                           Visibility="{Binding IsMuted, Converter={StaticResource BoolToVis}}"/>
+                                                <Border Background="#DC2626" CornerRadius="4" Padding="5,1" Margin="8,0,0,0" VerticalAlignment="Center"
+                                                        Visibility="{Binding IsStreaming, Converter={StaticResource BoolToVis}}">
+                                                    <TextBlock Text="В ЭФИРЕ" FontSize="9" FontWeight="Bold" Foreground="White"/>
+                                                </Border>
+                                            </StackPanel>
+                                            <Button Grid.Column="1" Content="Смотреть" Style="{StaticResource SmallButton}" Background="#7C3AED"
+                                                    Margin="6,0,0,0" Click="WatchStream_Click"
+                                                    Visibility="{Binding CanWatch, Converter={StaticResource BoolToVis}}"/>
+                                            <Grid Grid.Row="1" Grid.ColumnSpan="2" Margin="0,6,0,0" Visibility="{Binding CanAdjustVolume, Converter={StaticResource BoolToVis}}">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="42"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Text="Громк.:" Foreground="#9CA3AF" FontSize="11" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                                <Slider Grid.Column="1" Minimum="0" Maximum="200" Value="{Binding VolumePercent}" VerticalAlignment="Center"/>
+                                                <TextBlock Grid.Column="2" Text="{Binding VolumeLabel}" FontSize="11" Foreground="#D1D5DB"
+                                                           HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                            </Grid>
+                                        </Grid>
+                                    </Border>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </ScrollViewer>
+                </Grid>
+            </Border>
+
+            <!-- Секция 3: Аудио и управление -->
+            <Border Grid.Row="2" Background="#1A1E26" CornerRadius="8" Padding="12" Margin="0,0,0,8">
+                <StackPanel>
+                    <TextBlock Text="Микрофон" Foreground="#9CA3AF" FontSize="11" Margin="0,0,0,3"/>
+                    <ComboBox ItemsSource="{Binding InputDevices}" SelectedItem="{Binding SelectedInputDevice}"
+                              DisplayMemberPath="Name" Margin="0,0,0,8"/>
+
+                    <TextBlock Text="Динамики / Наушники" Foreground="#9CA3AF" FontSize="11" Margin="0,0,0,3"/>
+                    <ComboBox ItemsSource="{Binding OutputDevices}" SelectedItem="{Binding SelectedOutputDevice}"
+                              DisplayMemberPath="Name" Margin="0,0,0,8"/>
+
+                    <TextBlock Text="{Binding VadThresholdLabel}" Foreground="#9CA3AF" FontSize="11" Margin="0,0,0,4"/>
+                    <ProgressBar Minimum="0" Maximum="100" Value="{Binding MicLevelPercent, Mode=OneWay}"
+                                 Height="8" Background="#11141A" Foreground="#22C55E" BorderThickness="0" Margin="0,0,0,4"/>
+                    <Slider Minimum="0" Maximum="100" Value="{Binding VadThresholdPercent}" Margin="0,0,0,10"/>
+
                     <Grid>
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="8"/>
+                            <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
-                        <Button Grid.Column="0" Content="Копировать Radmin IP" Background="#2A303D" Click="CopyAddress_Click"
-                                Visibility="{Binding HasCopyAddress, Converter={StaticResource BoolToVis}}" Margin="0,0,8,0"/>
-                        <Button Grid.Column="1" Content="Отключиться" Background="#DC2626" Click="LeaveRoom_Click" IsEnabled="{Binding IsNotBusy}"/>
+                        <Button Grid.Column="0" Content="{Binding MuteButtonText}" Click="ToggleMute_Click">
+                            <Button.Style>
+                                <Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+                                    <Setter Property="Background" Value="#2A303D"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsMuted}" Value="True">
+                                            <Setter Property="Background" Value="#DC2626"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </Button.Style>
+                        </Button>
+                        <Button Grid.Column="2" Content="{Binding DeafenButtonText}" Click="ToggleDeafen_Click">
+                            <Button.Style>
+                                <Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+                                    <Setter Property="Background" Value="#2A303D"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsDeafened}" Value="True">
+                                            <Setter Property="Background" Value="#DC2626"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </Button.Style>
+                        </Button>
                     </Grid>
                 </StackPanel>
-            </StackPanel>
-        </Border>
+            </Border>
 
-        <!-- Секция 2: Участники комнаты -->
-        <Border Grid.Row="1" Background="#1A1E26" CornerRadius="8" Padding="12" Margin="0,0,0,10">
+            <!-- Строка статуса -->
+            <TextBlock Grid.Row="3" Text="{Binding StatusMessage}" Foreground="#9CA3AF" FontSize="11" TextTrimming="CharacterEllipsis"
+                       ToolTip="{Binding StatusMessage}"/>
+        </Grid>
+
+        <!-- ================= Правая колонка: чат ================= -->
+        <Border Grid.Column="1" Background="#1A1E26" CornerRadius="8" Margin="12,0,0,0" Padding="12"
+                AllowDrop="True" DragOver="Chat_DragOver" Drop="Chat_Drop">
             <Grid>
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="*"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
                 </Grid.RowDefinitions>
-                <TextBlock Text="Участники" FontWeight="SemiBold" Foreground="#9CA3AF" Margin="0,0,0,8"/>
-                <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
-                    <ItemsControl ItemsSource="{Binding Participants}">
+
+                <DockPanel Margin="0,0,0,8">
+                    <TextBlock Text="Чат" FontWeight="SemiBold" Foreground="#9CA3AF"/>
+                    <TextBlock Text="файлы можно перетащить сюда" Foreground="#4B5563" FontSize="11"
+                               HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                </DockPanel>
+
+                <ScrollViewer x:Name="ChatScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                    <ItemsControl ItemsSource="{Binding Chat.Messages}">
                         <ItemsControl.ItemTemplate>
                             <DataTemplate>
-                                <Border Background="#222733" CornerRadius="6" Padding="8" Margin="0,0,0,6">
-                                    <Grid>
-                                        <Grid.RowDefinitions>
-                                            <RowDefinition Height="Auto"/>
-                                            <RowDefinition Height="Auto"/>
-                                        </Grid.RowDefinitions>
-                                        <StackPanel Orientation="Horizontal">
-                                            <Ellipse Width="10" Height="10" Margin="0,0,8,0" VerticalAlignment="Center">
-                                                <Ellipse.Style>
-                                                    <Style TargetType="Ellipse">
-                                                        <Setter Property="Fill" Value="#4B5563"/>
-                                                        <Style.Triggers>
-                                                            <DataTrigger Binding="{Binding IsSpeaking}" Value="True">
-                                                                <Setter Property="Fill" Value="#22C55E"/>
-                                                            </DataTrigger>
-                                                        </Style.Triggers>
-                                                    </Style>
-                                                </Ellipse.Style>
-                                            </Ellipse>
-                                            <TextBlock Text="{Binding Nickname}" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                                            <TextBlock Text="{Binding RoleLabel}" Foreground="#9CA3AF" Margin="6,0,0,0" VerticalAlignment="Center"/>
-                                            <TextBlock Text="🔇" Foreground="#EF4444" Margin="8,0,0,0" VerticalAlignment="Center"
-                                                       Visibility="{Binding IsMuted, Converter={StaticResource BoolToVis}}"/>
+                                <StackPanel Margin="0,0,8,0">
+                                    <StackPanel Orientation="Horizontal" Margin="0,8,0,2"
+                                                Visibility="{Binding ShowHeader, Converter={StaticResource BoolToVis}}">
+                                        <TextBlock Text="{Binding Nickname}" FontWeight="SemiBold" Foreground="{Binding NickBrush}"/>
+                                        <TextBlock Text="{Binding TimeText}" Foreground="#6B7280" FontSize="11" Margin="8,0,0,0" VerticalAlignment="Bottom"/>
+                                    </StackPanel>
+
+                                    <TextBox Style="{StaticResource ChatText}" Text="{Binding Text, Mode=OneWay}"
+                                             Visibility="{Binding HasText, Converter={StaticResource BoolToVis}}" Margin="0,1,0,1"/>
+
+                                    <!-- Картинка -->
+                                    <StackPanel Visibility="{Binding HasImagePreview, Converter={StaticResource BoolToVis}}" Margin="0,4,0,2">
+                                        <Border CornerRadius="6" HorizontalAlignment="Left" Cursor="Hand" ClipToBounds="True"
+                                                ToolTip="Открыть в просмотрщике">
+                                            <Border.InputBindings>
+                                                <MouseBinding MouseAction="LeftClick"
+                                                              Command="{Binding DataContext.Chat.OpenCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                              CommandParameter="{Binding}"/>
+                                            </Border.InputBindings>
+                                            <Image Source="{Binding ImagePreview}" MaxWidth="380" MaxHeight="300" Stretch="Uniform"
+                                                   HorizontalAlignment="Left" RenderOptions.BitmapScalingMode="HighQuality"/>
+                                        </Border>
+                                        <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
+                                            <TextBlock Text="{Binding FileName}" Foreground="#6B7280" FontSize="11" VerticalAlignment="Center"
+                                                       MaxWidth="220" TextTrimming="CharacterEllipsis" Margin="0,0,8,0"/>
+                                            <Button Content="Сохранить" Style="{StaticResource SmallButton}"
+                                                    Visibility="{Binding CanDownload, Converter={StaticResource BoolToVis}}"
+                                                    Command="{Binding DataContext.Chat.DownloadCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                    CommandParameter="{Binding}"/>
+                                            <Button Content="Показать в папке" Style="{StaticResource SmallButton}"
+                                                    Visibility="{Binding IsDownloaded, Converter={StaticResource BoolToVis}}"
+                                                    Command="{Binding DataContext.Chat.ShowInFolderCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                    CommandParameter="{Binding}"/>
                                         </StackPanel>
-                                        <Grid Grid.Row="1" Margin="0,6,0,0" Visibility="{Binding CanAdjustVolume, Converter={StaticResource BoolToVis}}">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="Auto"/>
-                                                <ColumnDefinition Width="*"/>
-                                                <ColumnDefinition Width="42"/>
-                                            </Grid.ColumnDefinitions>
-                                            <TextBlock Text="Громк.:" Foreground="#9CA3AF" FontSize="11" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                                            <Slider Grid.Column="1" Minimum="0" Maximum="200" Value="{Binding VolumePercent}" VerticalAlignment="Center"/>
-                                            <TextBlock Grid.Column="2" Text="{Binding VolumeLabel}" FontSize="11" Foreground="#D1D5DB"
-                                                       HorizontalAlignment="Right" VerticalAlignment="Center"/>
-                                        </Grid>
-                                    </Grid>
-                                </Border>
+                                    </StackPanel>
+
+                                    <!-- Файл -->
+                                    <Border Background="#222733" CornerRadius="6" Padding="10,8" Margin="0,4,0,2" HorizontalAlignment="Left"
+                                            MinWidth="260" MaxWidth="420"
+                                            Visibility="{Binding ShowFileCard, Converter={StaticResource BoolToVis}}">
+                                        <StackPanel>
+                                            <DockPanel>
+                                                <TextBlock Text="📄" FontSize="22" Margin="0,0,10,0" VerticalAlignment="Center"/>
+                                                <StackPanel VerticalAlignment="Center">
+                                                    <TextBlock Text="{Binding FileName}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                                                    <TextBlock Text="{Binding SizeText}" Foreground="#9CA3AF" FontSize="11"/>
+                                                </StackPanel>
+                                            </DockPanel>
+                                            <StackPanel Visibility="{Binding IsTransferring, Converter={StaticResource BoolToVis}}" Margin="0,8,0,0">
+                                                <ProgressBar Height="5" Minimum="0" Maximum="100" Value="{Binding Progress, Mode=OneWay}"
+                                                             Background="#11141A" Foreground="#3B82F6" BorderThickness="0"/>
+                                                <TextBlock Text="{Binding TransferText}" Foreground="#9CA3AF" FontSize="11" Margin="0,3,0,0"/>
+                                            </StackPanel>
+                                            <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                                                <Button Content="Скачать" Style="{StaticResource SmallButton}" Background="#2563EB"
+                                                        Visibility="{Binding CanDownload, Converter={StaticResource BoolToVis}}"
+                                                        Command="{Binding DataContext.Chat.DownloadCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                        CommandParameter="{Binding}"/>
+                                                <Button Content="Открыть" Style="{StaticResource SmallButton}" Background="#2563EB"
+                                                        Visibility="{Binding IsDownloaded, Converter={StaticResource BoolToVis}}"
+                                                        Command="{Binding DataContext.Chat.OpenCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                        CommandParameter="{Binding}"/>
+                                                <Button Content="Показать в папке" Style="{StaticResource SmallButton}"
+                                                        Visibility="{Binding IsDownloaded, Converter={StaticResource BoolToVis}}"
+                                                        Command="{Binding DataContext.Chat.ShowInFolderCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                        CommandParameter="{Binding}"/>
+                                            </StackPanel>
+                                        </StackPanel>
+                                    </Border>
+                                </StackPanel>
                             </DataTemplate>
                         </ItemsControl.ItemTemplate>
                     </ItemsControl>
                 </ScrollViewer>
+
+                <!-- Отправляемые файлы -->
+                <ItemsControl Grid.Row="2" ItemsSource="{Binding Chat.Uploads}" Margin="0,6,0,0">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Border Background="#222733" CornerRadius="6" Padding="8,5" Margin="0,0,0,4">
+                                <StackPanel>
+                                    <DockPanel>
+                                        <TextBlock DockPanel.Dock="Right" Text="{Binding StatusText}" FontSize="11" Margin="8,0,0,0">
+                                            <TextBlock.Style>
+                                                <Style TargetType="TextBlock">
+                                                    <Setter Property="Foreground" Value="#9CA3AF"/>
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsFailed}" Value="True">
+                                                            <Setter Property="Foreground" Value="#F87171"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBlock.Style>
+                                        </TextBlock>
+                                        <TextBlock FontSize="11" TextTrimming="CharacterEllipsis">
+                                            <Run Text="⬆"/>
+                                            <Run Text="{Binding FileName, Mode=OneWay}"/>
+                                            <Run Text="{Binding SizeText, Mode=OneWay}" Foreground="#6B7280"/>
+                                        </TextBlock>
+                                    </DockPanel>
+                                    <ProgressBar Height="4" Margin="0,4,0,0" Minimum="0" Maximum="100" Value="{Binding Progress, Mode=OneWay}"
+                                                 Background="#11141A" Foreground="#22C55E" BorderThickness="0"/>
+                                </StackPanel>
+                            </Border>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+
+                <!-- Поле ввода -->
+                <Grid Grid.Row="3" Margin="0,6,0,0" IsEnabled="{Binding Chat.CanChat}">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <Button Grid.Column="0" Content="📎" Background="#2A303D" Padding="11,6" Margin="0,0,6,0" FontSize="14"
+                            VerticalAlignment="Bottom" Click="AttachFile_Click" ToolTip="Отправить файлы"/>
+                    <Grid Grid.Column="1">
+                        <TextBox x:Name="ChatInput" Text="{Binding Chat.DraftText, UpdateSourceTrigger=PropertyChanged}"
+                                 AcceptsReturn="True" TextWrapping="Wrap" MaxHeight="140" VerticalScrollBarVisibility="Auto"
+                                 MaxLength="4000" PreviewKeyDown="ChatInput_PreviewKeyDown"/>
+                        <TextBlock Text="{Binding Chat.ChatPlaceholder}" Foreground="#6B7280" Margin="10,7,10,0" IsHitTestVisible="False"
+                                   TextTrimming="CharacterEllipsis" FontSize="12">
+                            <TextBlock.Style>
+                                <Style TargetType="TextBlock">
+                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding Text, ElementName=ChatInput}" Value="">
+                                            <Setter Property="Visibility" Value="Visible"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </TextBlock.Style>
+                        </TextBlock>
+                    </Grid>
+                    <Button Grid.Column="2" Content="➤" Padding="13,6" Margin="6,0,0,0" FontSize="14" VerticalAlignment="Bottom"
+                            Click="SendChat_Click" ToolTip="Отправить (Enter)"/>
+                </Grid>
             </Grid>
         </Border>
-
-        <!-- Секция 3: Аудио и управление -->
-        <Border Grid.Row="2" Background="#1A1E26" CornerRadius="8" Padding="12" Margin="0,0,0,8">
-            <StackPanel>
-                <TextBlock Text="Микрофон" Foreground="#9CA3AF" FontSize="11" Margin="0,0,0,3"/>
-                <ComboBox ItemsSource="{Binding InputDevices}" SelectedItem="{Binding SelectedInputDevice}"
-                          DisplayMemberPath="Name" Margin="0,0,0,8"/>
-
-                <TextBlock Text="Динамики / Наушники" Foreground="#9CA3AF" FontSize="11" Margin="0,0,0,3"/>
-                <ComboBox ItemsSource="{Binding OutputDevices}" SelectedItem="{Binding SelectedOutputDevice}"
-                          DisplayMemberPath="Name" Margin="0,0,0,8"/>
-
-                <TextBlock Text="{Binding VadThresholdLabel}" Foreground="#9CA3AF" FontSize="11" Margin="0,0,0,4"/>
-                <ProgressBar Minimum="0" Maximum="100" Value="{Binding MicLevelPercent, Mode=OneWay}"
-                             Height="8" Background="#11141A" Foreground="#22C55E" BorderThickness="0" Margin="0,0,0,4"/>
-                <Slider Minimum="0" Maximum="100" Value="{Binding VadThresholdPercent}" Margin="0,0,0,10"/>
-
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="8"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <Button Grid.Column="0" Content="{Binding MuteButtonText}" Click="ToggleMute_Click">
-                        <Button.Style>
-                            <Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
-                                <Setter Property="Background" Value="#2A303D"/>
-                                <Style.Triggers>
-                                    <DataTrigger Binding="{Binding IsMuted}" Value="True">
-                                        <Setter Property="Background" Value="#DC2626"/>
-                                    </DataTrigger>
-                                </Style.Triggers>
-                            </Style>
-                        </Button.Style>
-                    </Button>
-                    <Button Grid.Column="2" Content="{Binding DeafenButtonText}" Click="ToggleDeafen_Click">
-                        <Button.Style>
-                            <Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
-                                <Setter Property="Background" Value="#2A303D"/>
-                                <Style.Triggers>
-                                    <DataTrigger Binding="{Binding IsDeafened}" Value="True">
-                                        <Setter Property="Background" Value="#DC2626"/>
-                                    </DataTrigger>
-                                </Style.Triggers>
-                            </Style>
-                        </Button.Style>
-                    </Button>
-                </Grid>
-            </StackPanel>
-        </Border>
-
-        <!-- Строка статуса -->
-        <TextBlock Grid.Row="3" Text="{Binding StatusMessage}" Foreground="#9CA3AF" FontSize="11" TextTrimming="CharacterEllipsis"/>
     </Grid>
 </Window>
