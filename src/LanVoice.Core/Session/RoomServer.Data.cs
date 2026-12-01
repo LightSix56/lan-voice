@@ -1,0 +1,517 @@
+using System.Collections.Concurrent;
+using System.Net.Sockets;
+using System.Threading.Channels;
+using LanVoice.Core.Protocol;
+
+namespace LanVoice.Core.Session;
+
+public sealed partial class RoomServer
+{
+    public const long MaxFileBytes = 2L * 1024 * 1024 * 1024;
+    public const long MaxRoomStorageBytes = 8L * 1024 * 1024 * 1024;
+    public const int MaxDataConnectionsPerPeer = 8;
+    private static readonly TimeSpan DataIdleTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan StreamWriteTimeout = TimeSpan.FromSeconds(10);
+
+    private static readonly string[] ImageExtensions =
+        [".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tif", ".tiff", ".ico"];
+
+    private sealed record StoredFile(string FileId, string Path, string FileName, long Size);
+
+    private sealed class StreamRelay
+    {
+        private readonly ConcurrentDictionary<long, Channel<byte[]>> _subscribers = new();
+        private long _nextSubscriberId;
+        private volatile byte[]? _lastFrame;
+        private volatile bool _ended;
+
+        public bool IsEnded => _ended;
+
+        public void Publish(byte[] frame)
+        {
+            _lastFrame = frame;
+            foreach (var ch in _subscribers.Values)
+                ch.Writer.TryWrite(frame);
+        }
+
+        public (long Id, ChannelReader<byte[]> Reader) Subscribe()
+        {
+            // Capacity 1 + DropOldest: a slow viewer only ever gets the freshest frame
+            // and never delays the publisher or other viewers.
+            var ch = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(1)
+            {
+                FullMode = BoundedChannelFullMode.DropOldest,
+                SingleReader = true,
+                SingleWriter = false
+            });
+
+            long id = Interlocked.Increment(ref _nextSubscriberId);
+            _subscribers[id] = ch;
+            if (_lastFrame is { } last)
+                ch.Writer.TryWrite(last);
+            if (_ended)
+                ch.Writer.TryComplete();
+            return (id, ch.Reader);
+        }
+
+        public void Unsubscribe(long id)
+        {
+            if (_subscribers.TryRemove(id, out var ch))
+                ch.Writer.TryComplete();
+        }
+
+        public void End()
+        {
+            _ended = true;
+            foreach (var id in _subscribers.Keys)
+                Unsubscribe(id);
+        }
+    }
+
+    private sealed class LocalStreamPublisher : ILocalStreamPublisher
+    {
+        private readonly RoomServer _server;
+        private readonly StreamRelay _relay;
+        private int _disposed;
+
+        public LocalStreamPublisher(RoomServer server, StreamRelay relay)
+        {
+            _server = server;
+            _relay = relay;
+        }
+
+        public bool IsActive => Volatile.Read(ref _disposed) == 0 && !_relay.IsEnded;
+
+        public void PublishFrame(byte[] jpegFrame)
+        {
+            if (IsActive && jpegFrame.Length > 0 && jpegFrame.Length <= BinaryFraming.MaxFrameBytes)
+                _relay.Publish(jpegFrame);
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                _server.StopStreamRelay(1, _relay);
+        }
+    }
+
+    private sealed class LocalSubscription : IDisposable
+    {
+        private readonly CancellationTokenSource _cts = new();
+
+        public LocalSubscription(StreamRelay relay, Action<byte[]> onFrame, Action onEnded)
+        {
+            var (id, reader) = relay.Subscribe();
+            var token = _cts.Token;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await foreach (var frame in reader.ReadAllAsync(token).ConfigureAwait(false))
+                    {
+                        try { onFrame(frame); }
+                        catch { /* Viewer errors must not kill the relay */ }
+                    }
+                }
+                catch (OperationCanceledException) { }
+                finally
+                {
+                    relay.Unsubscribe(id);
+                    if (!token.IsCancellationRequested)
+                    {
+                        try { onEnded(); } catch { }
+                    }
+                }
+            }, CancellationToken.None);
+        }
+
+        public void Dispose()
+        {
+            try { _cts.Cancel(); } catch (ObjectDisposedException) { }
+        }
+    }
+
+    private readonly string _storageDirectory;
+    private readonly ConcurrentDictionary<string, StoredFile> _files = new();
+    private readonly ConcurrentDictionary<ushort, StreamRelay> _streams = new();
+    private long _storedBytes;
+
+    // ---------------- Local (host) bridge ----------------
+
+    public async Task<ChatAttachment> UploadLocalFileAsync(string sourcePath, string? text, IProgress<long>? progress, CancellationToken ct)
+    {
+        if (!_peers.TryGetValue(1, out var host))
+            throw new InvalidOperationException("Хост не в комнате.");
+
+        var info = new FileInfo(sourcePath);
+        if (!info.Exists)
+            throw new FileNotFoundException("Файл не найден.", sourcePath);
+
+        var stored = ReserveFile(info.Name, info.Length);
+        try
+        {
+            await using (var src = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 81920, useAsync: true))
+            await using (var dst = new FileStream(stored.Path, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 81920, useAsync: true))
+            {
+                await CopyExactAsync(src, dst, info.Length, progress, ct, idleTimeout: null).ConfigureAwait(false);
+            }
+
+            var attachment = CommitFile(stored);
+            await PostChatAsync(host, text, attachment).ConfigureAwait(false);
+            return attachment;
+        }
+        catch
+        {
+            AbortFile(stored);
+            throw;
+        }
+    }
+
+    public Stream OpenLocalFile(string fileId, out long size)
+    {
+        if (!_files.TryGetValue(fileId, out var file))
+            throw new FileNotFoundException("Файл больше недоступен (комната закрыта или файл удалён).");
+
+        size = file.Size;
+        return new FileStream(file.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
+    }
+
+    public ILocalStreamPublisher StartLocalStream()
+    {
+        if (!_peers.TryGetValue(1, out _))
+            throw new InvalidOperationException("Хост не в комнате.");
+
+        var relay = BeginStreamRelay(1) ?? throw new InvalidOperationException("Трансляция уже идёт.");
+        return new LocalStreamPublisher(this, relay);
+    }
+
+    public IDisposable SubscribeLocalStream(ushort publisherPeerId, Action<byte[]> onFrame, Action onEnded)
+    {
+        if (!_streams.TryGetValue(publisherPeerId, out var relay) || relay.IsEnded)
+            throw new InvalidOperationException("Участник сейчас не ведёт трансляцию.");
+
+        return new LocalSubscription(relay, onFrame, onEnded);
+    }
+
+    // ---------------- Remote data connections ----------------
+
+    private async Task HandleDataConnectionAsync(ControlMessage hello, TcpClient tcp, NetworkStream stream, CancellationToken ct)
+    {
+        if (hello.PeerId is not ushort peerId ||
+            !_peers.TryGetValue(peerId, out var peer) ||
+            peer.IsHost ||
+            hello.SessionToken != peer.SessionToken)
+        {
+            await TrySendDataRejected(stream, "Нет доступа: подключитесь к комнате заново.", ct);
+            return;
+        }
+
+        if (peer.DataConnections.Count >= MaxDataConnectionsPerPeer || !peer.DataConnections.TryAdd(tcp, 0))
+        {
+            await TrySendDataRejected(stream, "Слишком много одновременных передач.", ct);
+            return;
+        }
+
+        try
+        {
+            switch (hello.Purpose)
+            {
+                case DataPurpose.Upload:
+                    await HandleUploadAsync(peer, hello, stream, ct).ConfigureAwait(false);
+                    break;
+                case DataPurpose.Download:
+                    await HandleDownloadAsync(hello, stream, ct).ConfigureAwait(false);
+                    break;
+                case DataPurpose.StreamPublish:
+                    await HandleStreamPublishAsync(peer, stream, ct).ConfigureAwait(false);
+                    break;
+                case DataPurpose.StreamSubscribe:
+                    await HandleStreamSubscribeAsync(hello, stream, ct).ConfigureAwait(false);
+                    break;
+                default:
+                    await TrySendDataRejected(stream, "Неизвестный тип передачи.", ct);
+                    break;
+            }
+        }
+        finally
+        {
+            peer.DataConnections.TryRemove(tcp, out _);
+        }
+    }
+
+    private async Task HandleUploadAsync(ConnectedPeer peer, ControlMessage hello, NetworkStream stream, CancellationToken ct)
+    {
+        long size = hello.FileSize ?? -1;
+        StoredFile stored;
+        try
+        {
+            stored = ReserveFile(hello.FileName, size);
+        }
+        catch (InvalidOperationException ex)
+        {
+            await TrySendDataRejected(stream, ex.Message, ct);
+            return;
+        }
+
+        bool committed = false;
+        try
+        {
+            await ControlFraming.WriteAsync(stream, ControlMessage.CreateDataAccepted(stored.FileId, size), ct).ConfigureAwait(false);
+
+            await using (var dst = new FileStream(stored.Path, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 81920, useAsync: true))
+            {
+                await CopyExactAsync(stream, dst, size, progress: null, ct, DataIdleTimeout).ConfigureAwait(false);
+            }
+
+            var attachment = CommitFile(stored);
+            committed = true;
+
+            using (var writeTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                writeTimeout.CancelAfter(ControlWriteTimeout);
+                await ControlFraming.WriteAsync(stream, ControlMessage.CreateUploadComplete(stored.FileId), writeTimeout.Token).ConfigureAwait(false);
+            }
+
+            await PostChatAsync(peer, hello.Text, attachment).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (!committed)
+                AbortFile(stored);
+        }
+    }
+
+    private async Task HandleDownloadAsync(ControlMessage hello, NetworkStream stream, CancellationToken ct)
+    {
+        if (hello.FileId == null || !_files.TryGetValue(hello.FileId, out var file))
+        {
+            await TrySendDataRejected(stream, "Файл больше недоступен (комната закрыта или файл удалён).", ct);
+            return;
+        }
+
+        await using var src = new FileStream(file.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
+        await ControlFraming.WriteAsync(stream, ControlMessage.CreateDataAccepted(file.FileId, file.Size), ct).ConfigureAwait(false);
+        await CopyExactAsync(src, stream, file.Size, progress: null, ct, DataIdleTimeout).ConfigureAwait(false);
+        await stream.FlushAsync(ct).ConfigureAwait(false);
+
+        // Let the client close first so the last bytes are not cut off by an RST.
+        using var linger = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        linger.CancelAfter(DataIdleTimeout);
+        try { await stream.ReadAsync(new byte[1], linger.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) { }
+    }
+
+    private async Task HandleStreamPublishAsync(ConnectedPeer peer, NetworkStream stream, CancellationToken ct)
+    {
+        var relay = BeginStreamRelay(peer.PeerId);
+        if (relay == null)
+        {
+            await TrySendDataRejected(stream, "Трансляция уже идёт.", ct);
+            return;
+        }
+
+        try
+        {
+            await ControlFraming.WriteAsync(stream, ControlMessage.CreateDataAccepted(), ct).ConfigureAwait(false);
+            while (!ct.IsCancellationRequested && !relay.IsEnded)
+            {
+                // No idle timeout: a static screen legitimately sends nothing for a long time.
+                var frame = await BinaryFraming.ReadFrameAsync(stream, ct).ConfigureAwait(false);
+                if (frame == null)
+                    break;
+                relay.Publish(frame);
+            }
+        }
+        finally
+        {
+            StopStreamRelay(peer.PeerId, relay);
+        }
+    }
+
+    private async Task HandleStreamSubscribeAsync(ControlMessage hello, NetworkStream stream, CancellationToken ct)
+    {
+        if (hello.TargetPeerId is not ushort target || !_streams.TryGetValue(target, out var relay) || relay.IsEnded)
+        {
+            await TrySendDataRejected(stream, "Участник сейчас не ведёт трансляцию.", ct);
+            return;
+        }
+
+        await ControlFraming.WriteAsync(stream, ControlMessage.CreateDataAccepted(), ct).ConfigureAwait(false);
+
+        var (id, reader) = relay.Subscribe();
+        using var session = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        // The viewer never sends anything: a completed read means it closed the window/connection.
+        _ = stream.ReadAsync(new byte[1], session.Token).AsTask().ContinueWith(
+            _ => { try { session.Cancel(); } catch (ObjectDisposedException) { } },
+            TaskScheduler.Default);
+
+        try
+        {
+            await foreach (var frame in reader.ReadAllAsync(session.Token).ConfigureAwait(false))
+            {
+                using var writeTimeout = CancellationTokenSource.CreateLinkedTokenSource(session.Token);
+                writeTimeout.CancelAfter(StreamWriteTimeout);
+                await BinaryFraming.WriteFrameAsync(stream, frame, writeTimeout.Token).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            relay.Unsubscribe(id);
+        }
+    }
+
+    // ---------------- Stream relay bookkeeping ----------------
+
+    private StreamRelay? BeginStreamRelay(ushort publisherId)
+    {
+        if (!_peers.TryGetValue(publisherId, out var peer))
+            return null;
+
+        var relay = new StreamRelay();
+        if (!_streams.TryAdd(publisherId, relay))
+            return null;
+
+        peer.IsStreaming = true;
+        _ = BroadcastControlAsync(ControlMessage.CreatePeerStreamChanged(publisherId, true), excludePeerId: 0);
+        return relay;
+    }
+
+    private void StopStreamRelay(ushort publisherId, StreamRelay relay)
+    {
+        relay.End();
+        if (!((ICollection<KeyValuePair<ushort, StreamRelay>>)_streams).Remove(new(publisherId, relay)))
+            return;
+
+        if (_peers.TryGetValue(publisherId, out var peer))
+        {
+            peer.IsStreaming = false;
+            _ = BroadcastControlAsync(ControlMessage.CreatePeerStreamChanged(publisherId, false), excludePeerId: 0);
+        }
+    }
+
+    private void EndStreamRelay(ushort publisherId)
+    {
+        if (_streams.TryRemove(publisherId, out var relay))
+            relay.End();
+    }
+
+    // ---------------- File storage ----------------
+
+    private StoredFile ReserveFile(string? requestedName, long size)
+    {
+        if (size < 0 || size > MaxFileBytes)
+            throw new InvalidOperationException($"Файл слишком большой (максимум {MaxFileBytes / (1024 * 1024 * 1024)} ГБ).");
+
+        if (Interlocked.Add(ref _storedBytes, size) > MaxRoomStorageBytes)
+        {
+            Interlocked.Add(ref _storedBytes, -size);
+            throw new InvalidOperationException("Хранилище комнаты заполнено. Пересоздайте комнату.");
+        }
+
+        Directory.CreateDirectory(_storageDirectory);
+        string fileId = Guid.NewGuid().ToString("N");
+        return new StoredFile(fileId, Path.Combine(_storageDirectory, fileId), SanitizeFileName(requestedName), size);
+    }
+
+    private ChatAttachment CommitFile(StoredFile stored)
+    {
+        _files[stored.FileId] = stored;
+        return new ChatAttachment(stored.FileId, stored.FileName, stored.Size, IsImageFileName(stored.FileName));
+    }
+
+    private void AbortFile(StoredFile stored)
+    {
+        Interlocked.Add(ref _storedBytes, -stored.Size);
+        try { File.Delete(stored.Path); } catch { /* best effort */ }
+    }
+
+    private void DeleteStorage()
+    {
+        _files.Clear();
+        Interlocked.Exchange(ref _storedBytes, 0);
+        try
+        {
+            if (Directory.Exists(_storageDirectory))
+                Directory.Delete(_storageDirectory, recursive: true);
+        }
+        catch { /* Files may still be open by a reader; temp folder is cleaned by the OS later */ }
+    }
+
+    public static bool IsImageFileName(string fileName) =>
+        ImageExtensions.Contains(Path.GetExtension(fileName), StringComparer.OrdinalIgnoreCase);
+
+    public static string SanitizeFileName(string? name)
+    {
+        string baseName = Path.GetFileName((name ?? "").Replace('\\', '/').Split('/').LastOrDefault() ?? "");
+        var invalid = Path.GetInvalidFileNameChars();
+        string cleaned = new string(baseName.Where(c => !invalid.Contains(c) && !char.IsControl(c)).ToArray()).Trim().TrimEnd('.');
+        if (cleaned.Length == 0)
+            cleaned = "file";
+        if (cleaned.Length > 120)
+        {
+            string ext = Path.GetExtension(cleaned);
+            if (ext.Length > 20) ext = "";
+            cleaned = cleaned[..(120 - ext.Length)] + ext;
+        }
+        return cleaned;
+    }
+
+    internal static async Task CopyExactAsync(Stream src, Stream dst, long count, IProgress<long>? progress, CancellationToken ct, TimeSpan? idleTimeout)
+    {
+        byte[] buffer = new byte[81920];
+        long remaining = count;
+        long done = 0;
+        long lastReport = 0;
+        while (remaining > 0)
+        {
+            int want = (int)Math.Min(buffer.Length, remaining);
+            int n;
+            if (idleTimeout is TimeSpan idle)
+            {
+                using var readTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                readTimeout.CancelAfter(idle);
+                n = await src.ReadAsync(buffer.AsMemory(0, want), readTimeout.Token).ConfigureAwait(false);
+            }
+            else
+            {
+                n = await src.ReadAsync(buffer.AsMemory(0, want), ct).ConfigureAwait(false);
+            }
+
+            if (n == 0)
+                throw new EndOfStreamException("Передача прервана.");
+
+            if (idleTimeout is TimeSpan writeIdle)
+            {
+                using var writeTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                writeTimeout.CancelAfter(writeIdle);
+                await dst.WriteAsync(buffer.AsMemory(0, n), writeTimeout.Token).ConfigureAwait(false);
+            }
+            else
+            {
+                await dst.WriteAsync(buffer.AsMemory(0, n), ct).ConfigureAwait(false);
+            }
+
+            remaining -= n;
+            done += n;
+            if (progress != null && (done - lastReport >= 256 * 1024 || remaining == 0))
+            {
+                lastReport = done;
+                progress.Report(done);
+            }
+        }
+
+        if (count == 0)
+            progress?.Report(0);
+    }
+
+    private static async Task TrySendDataRejected(NetworkStream stream, string reason, CancellationToken ct)
+    {
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(ControlWriteTimeout);
+            await ControlFraming.WriteAsync(stream, ControlMessage.CreateDataRejected(reason), timeout.Token).ConfigureAwait(false);
+        }
+        catch { /* Ignore */ }
+    }
+}

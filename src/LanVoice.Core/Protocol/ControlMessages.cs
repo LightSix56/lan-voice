@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using LanVoice.Core.Audio;
@@ -16,10 +17,41 @@ public enum ControlMessageType
     PeerMuteChanged,
     Ping,
     Pong,
-    Leave
+    Leave,
+
+    // Chat (control channel)
+    ChatSend,
+    ChatMessage,
+
+    // Screen sharing state (control channel)
+    PeerStreamChanged,
+
+    // Data channel handshake (separate TCP connection to the same port)
+    DataHello,
+    DataAccepted,
+    DataRejected,
+    UploadComplete
 }
 
-public sealed record PeerInfo(ushort PeerId, string Nickname, bool IsHost, bool IsMuted);
+public enum DataPurpose
+{
+    Upload,
+    Download,
+    StreamPublish,
+    StreamSubscribe
+}
+
+public sealed record PeerInfo(ushort PeerId, string Nickname, bool IsHost, bool IsMuted, bool IsStreaming = false);
+
+public sealed record ChatAttachment(string FileId, string FileName, long FileSize, bool IsImage);
+
+public sealed record ChatMessageInfo(
+    long MessageId,
+    ushort FromPeerId,
+    string Nickname,
+    string Text,
+    long TimestampUnixMs,
+    ChatAttachment? Attachment = null);
 
 public sealed record ControlMessage(
     ControlMessageType Type,
@@ -31,7 +63,15 @@ public sealed record ControlMessage(
     PeerInfo? Peer = null,
     bool? IsMuted = null,
     long? ClientTicksMs = null,
-    string? Reason = null)
+    string? Reason = null,
+    string? Text = null,
+    ChatMessageInfo? Chat = null,
+    DataPurpose? Purpose = null,
+    string? FileId = null,
+    string? FileName = null,
+    long? FileSize = null,
+    ushort? TargetPeerId = null,
+    bool? IsStreaming = null)
 {
     public static ControlMessage CreateJoinRequest(string nickname) =>
         new(ControlMessageType.JoinRequest, ProtocolVersion: AudioConstants.ProtocolVersion, Nickname: nickname);
@@ -62,6 +102,44 @@ public sealed record ControlMessage(
 
     public static ControlMessage CreateLeave() =>
         new(ControlMessageType.Leave);
+
+    public static ControlMessage CreateChatSend(string text) =>
+        new(ControlMessageType.ChatSend, Text: text);
+
+    public static ControlMessage CreateChatMessage(ChatMessageInfo chat) =>
+        new(ControlMessageType.ChatMessage, Chat: chat);
+
+    public static ControlMessage CreatePeerStreamChanged(ushort peerId, bool isStreaming) =>
+        new(ControlMessageType.PeerStreamChanged, PeerId: peerId, IsStreaming: isStreaming);
+
+    public static ControlMessage CreateDataHello(
+        DataPurpose purpose,
+        ushort peerId,
+        uint sessionToken,
+        string? fileId = null,
+        string? fileName = null,
+        long? fileSize = null,
+        ushort? targetPeerId = null,
+        string? text = null) =>
+        new(ControlMessageType.DataHello,
+            ProtocolVersion: AudioConstants.ProtocolVersion,
+            Purpose: purpose,
+            PeerId: peerId,
+            SessionToken: sessionToken,
+            FileId: fileId,
+            FileName: fileName,
+            FileSize: fileSize,
+            TargetPeerId: targetPeerId,
+            Text: text);
+
+    public static ControlMessage CreateDataAccepted(string? fileId = null, long? fileSize = null) =>
+        new(ControlMessageType.DataAccepted, FileId: fileId, FileSize: fileSize);
+
+    public static ControlMessage CreateDataRejected(string reason) =>
+        new(ControlMessageType.DataRejected, Reason: reason);
+
+    public static ControlMessage CreateUploadComplete(string fileId) =>
+        new(ControlMessageType.UploadComplete, FileId: fileId);
 }
 
 public static class ControlFraming
@@ -69,6 +147,8 @@ public static class ControlFraming
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        // Not embedded in HTML: keep Cyrillic as raw UTF-8 instead of \uXXXX escapes (3x smaller).
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
         Converters = { new JsonStringEnumConverter() }
     };
 
@@ -111,16 +191,54 @@ public static class ControlFraming
         }
     }
 
-    private static async Task<int> ReadExactAsync(Stream stream, byte[] buffer, CancellationToken ct)
+    internal static async Task<int> ReadExactAsync(Stream stream, Memory<byte> buffer, CancellationToken ct)
     {
         int total = 0;
         while (total < buffer.Length)
         {
-            int n = await stream.ReadAsync(buffer.AsMemory(total), ct).ConfigureAwait(false);
+            int n = await stream.ReadAsync(buffer[total..], ct).ConfigureAwait(false);
             if (n == 0)
                 return total;
             total += n;
         }
         return total;
+    }
+}
+
+/// <summary>Binary length-prefixed frames used by the screen-sharing data channel.</summary>
+public static class BinaryFraming
+{
+    public const int MaxFrameBytes = 8 * 1024 * 1024;
+
+    public static async Task WriteFrameAsync(Stream stream, ReadOnlyMemory<byte> frame, CancellationToken ct)
+    {
+        if (frame.Length <= 0 || frame.Length > MaxFrameBytes)
+            throw new ArgumentOutOfRangeException(nameof(frame), $"Frame size {frame.Length} is out of range.");
+
+        byte[] header = new byte[4];
+        BinaryPrimitives.WriteInt32LittleEndian(header, frame.Length);
+        await stream.WriteAsync(header, ct).ConfigureAwait(false);
+        await stream.WriteAsync(frame, ct).ConfigureAwait(false);
+        await stream.FlushAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <returns>The frame, or null when the stream ended cleanly before a new frame.</returns>
+    public static async Task<byte[]?> ReadFrameAsync(Stream stream, CancellationToken ct)
+    {
+        byte[] header = new byte[4];
+        int read = await ControlFraming.ReadExactAsync(stream, header, ct).ConfigureAwait(false);
+        if (read == 0)
+            return null;
+        if (read < 4)
+            throw new EndOfStreamException("Truncated frame header.");
+
+        int length = BinaryPrimitives.ReadInt32LittleEndian(header);
+        if (length <= 0 || length > MaxFrameBytes)
+            throw new InvalidDataException($"Invalid frame length: {length}.");
+
+        byte[] frame = new byte[length];
+        if (await ControlFraming.ReadExactAsync(stream, frame, ct).ConfigureAwait(false) < length)
+            throw new EndOfStreamException("Truncated frame.");
+        return frame;
     }
 }

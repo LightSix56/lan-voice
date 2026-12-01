@@ -12,6 +12,6 @@ public static class AudioConstants
     public const int VoiceHeaderBytes = 16;
     public const int MaxOpusPayloadBytes = 1400;
     public const int MaxControlFrameBytes = 65536;
-    public const int ProtocolVersion = 1;
+    public const int ProtocolVersion = 2;
     public const ushort VoicePacketMagic = 0x4C56; // "LV"
 }

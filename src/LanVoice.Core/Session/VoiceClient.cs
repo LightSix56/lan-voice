@@ -13,9 +13,10 @@ public sealed record ParticipantSnapshot(
     bool IsHost,
     bool IsMuted,
     bool IsSpeaking,
-    float Volume);
+    float Volume,
+    bool IsStreaming = false);
 
-public sealed class VoiceClient : IAsyncDisposable
+public sealed partial class VoiceClient : IAsyncDisposable
 {
     private sealed class RemotePeerAudioState : IDisposable
     {
@@ -26,6 +27,7 @@ public sealed class VoiceClient : IAsyncDisposable
         public required string Nickname { get; set; }
         public required bool IsHost { get; init; }
         public bool IsMuted { get; set; }
+        public bool IsStreaming { get; set; }
         public float Volume { get; set; } = 1.0f;
         public long LastVoiceTickMs { get; set; } = -1;
         public JitterBuffer Jitter { get; } = new(prebufferFrames: 2, maxFrames: 8);
@@ -86,6 +88,11 @@ public sealed class VoiceClient : IAsyncDisposable
     private NetworkStream? _tcpStream;
     private UdpClient? _udp;
     private IPEndPoint? _remoteUdpEndPoint;
+    private IPAddress? _dataBindAddress;
+    private IPAddress? _dataHostAddress;
+    private int _dataPort;
+    private volatile bool _isLocalStreaming;
+    private readonly HashSet<long> _seenChatIds = new();
     private CancellationTokenSource? _cts;
     private Task? _tcpReadTask;
     private Task? _udpReadTask;
@@ -110,6 +117,7 @@ public sealed class VoiceClient : IAsyncDisposable
     public event Action? ParticipantsChanged;
     public event Action<int>? RttUpdated;
     public event Action<string>? Disconnected;
+    public event Action<ChatMessageInfo>? ChatMessageReceived;
 
     public ushort LocalPeerId { get; private set; }
     public bool IsConnected => _isConnected;
@@ -139,6 +147,8 @@ public sealed class VoiceClient : IAsyncDisposable
         _localIsHost = true;
         _txSequence = 0;
         _txTimestamp = 0;
+        _isLocalStreaming = false;
+        lock (_seenChatIds) _seenChatIds.Clear();
 
         var result = server.JoinLocal(_localNickname, OnLocalControlReceived, OnVoicePacketReceived);
         LocalPeerId = result.PeerId;
@@ -169,6 +179,8 @@ public sealed class VoiceClient : IAsyncDisposable
         _localIsHost = false;
         _txSequence = 0;
         _txTimestamp = 0;
+        _isLocalStreaming = false;
+        lock (_seenChatIds) _seenChatIds.Clear();
 
         var tcp = new TcpClient(new IPEndPoint(bindAddress, 0)) { NoDelay = true };
         var udp = new UdpClient(new IPEndPoint(bindAddress, 0));
@@ -200,6 +212,9 @@ public sealed class VoiceClient : IAsyncDisposable
             _tcpStream = stream;
             _udp = udp;
             _remoteUdpEndPoint = new IPEndPoint(hostAddress, port);
+            _dataBindAddress = bindAddress;
+            _dataHostAddress = hostAddress;
+            _dataPort = port;
             LocalPeerId = reply.PeerId.Value;
             _sessionToken = reply.SessionToken.Value;
             _lastPongMs = _clock.ElapsedMilliseconds;
@@ -273,7 +288,8 @@ public sealed class VoiceClient : IAsyncDisposable
                 _localIsHost,
                 _isMuted,
                 _isLocalSpeaking && !_isMuted,
-                1.0f));
+                1.0f,
+                _isLocalStreaming));
         }
 
         foreach (var peer in _remotePeers.Values.OrderBy(p => p.PeerId))
@@ -285,7 +301,8 @@ public sealed class VoiceClient : IAsyncDisposable
                 peer.IsHost,
                 peer.IsMuted,
                 speaking,
-                peer.Volume));
+                peer.Volume,
+                peer.IsStreaming));
         }
 
         return list;
@@ -445,6 +462,26 @@ public sealed class VoiceClient : IAsyncDisposable
                 }
                 break;
 
+            case ControlMessageType.ChatMessage when msg.Chat != null:
+                bool isNew;
+                lock (_seenChatIds) isNew = _seenChatIds.Add(msg.Chat.MessageId);
+                if (isNew)
+                    ChatMessageReceived?.Invoke(msg.Chat);
+                break;
+
+            case ControlMessageType.PeerStreamChanged when msg.PeerId.HasValue && msg.IsStreaming.HasValue:
+                if (msg.PeerId.Value == LocalPeerId)
+                {
+                    _isLocalStreaming = msg.IsStreaming.Value;
+                    ParticipantsChanged?.Invoke();
+                }
+                else if (_remotePeers.TryGetValue(msg.PeerId.Value, out var streamingPeer))
+                {
+                    streamingPeer.IsStreaming = msg.IsStreaming.Value;
+                    ParticipantsChanged?.Invoke();
+                }
+                break;
+
             case ControlMessageType.Pong when msg.ClientTicksMs.HasValue:
                 _lastPongMs = _clock.ElapsedMilliseconds;
                 _rttMs = (int)Math.Max(0, _lastPongMs - msg.ClientTicksMs.Value);
@@ -472,6 +509,7 @@ public sealed class VoiceClient : IAsyncDisposable
         {
             existing.Nickname = p.Nickname;
             existing.IsMuted = p.IsMuted;
+            existing.IsStreaming = p.IsStreaming;
             return;
         }
 
@@ -480,7 +518,8 @@ public sealed class VoiceClient : IAsyncDisposable
             PeerId = p.PeerId,
             Nickname = p.Nickname,
             IsHost = p.IsHost,
-            IsMuted = p.IsMuted
+            IsMuted = p.IsMuted,
+            IsStreaming = p.IsStreaming
         };
 
         if (!_remotePeers.TryAdd(p.PeerId, created))

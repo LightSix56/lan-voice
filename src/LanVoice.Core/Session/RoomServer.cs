@@ -8,10 +8,12 @@ using LanVoice.Core.Protocol;
 
 namespace LanVoice.Core.Session;
 
-public sealed class RoomServer : ILocalServerBridge, IAsyncDisposable
+public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
 {
     public const int MaxPeers = 16;
     public const int MaxNicknameLength = 32;
+    public const int MaxChatTextLength = 4000;
+    public const int ChatHistorySize = 100;
     private const int MaxPendingHandshakes = 16;
     private static readonly TimeSpan ControlWriteTimeout = TimeSpan.FromSeconds(2);
 
@@ -22,6 +24,7 @@ public sealed class RoomServer : ILocalServerBridge, IAsyncDisposable
         public required string Nickname { get; set; }
         public required bool IsHost { get; init; }
         public bool IsMuted { get; set; }
+        public volatile bool IsStreaming;
         public TcpClient? Tcp { get; init; }
         public NetworkStream? Stream { get; init; }
         public SemaphoreSlim WriteLock { get; } = new(1, 1);
@@ -29,8 +32,9 @@ public sealed class RoomServer : ILocalServerBridge, IAsyncDisposable
         public DateTime LastSeenUtc { get; set; } = DateTime.UtcNow;
         public Action<ControlMessage>? LocalControlSink { get; init; }
         public Action<VoicePacket>? LocalVoiceSink { get; init; }
+        public ConcurrentDictionary<TcpClient, byte> DataConnections { get; } = new();
 
-        public PeerInfo ToPeerInfo() => new(PeerId, Nickname, IsHost, IsMuted);
+        public PeerInfo ToPeerInfo() => new(PeerId, Nickname, IsHost, IsMuted, IsStreaming);
     }
 
     private readonly IPAddress _bindAddress;
@@ -40,6 +44,10 @@ public sealed class RoomServer : ILocalServerBridge, IAsyncDisposable
     private ushort _nextPeerId = 2;
     private int _pendingHandshakes;
 
+    private readonly object _chatLock = new();
+    private readonly Queue<ChatMessageInfo> _chatHistory = new();
+    private long _nextMessageId;
+
     private TcpListener? _tcpListener;
     private UdpClient? _udpClient;
     private CancellationTokenSource? _cts;
@@ -47,10 +55,11 @@ public sealed class RoomServer : ILocalServerBridge, IAsyncDisposable
     private Task? _udpReceiveLoop;
     private Task? _watchdogLoop;
 
-    public RoomServer(IPAddress bindAddress, int port = AudioConstants.DefaultPort)
+    public RoomServer(IPAddress bindAddress, int port = AudioConstants.DefaultPort, string? storageDirectory = null)
     {
         _bindAddress = bindAddress;
         _requestedPort = port;
+        _storageDirectory = storageDirectory ?? Path.Combine(Path.GetTempPath(), "LanVoice", "room-" + Guid.NewGuid().ToString("N"));
     }
 
     public IPAddress BindAddress => _bindAddress;
@@ -102,6 +111,8 @@ public sealed class RoomServer : ILocalServerBridge, IAsyncDisposable
 
         _peers[1] = hostPeer;
         var list = _peers.Values.Select(p => p.ToPeerInfo()).ToList();
+        foreach (var chat in SnapshotChatHistory())
+            onControlMessage(ControlMessage.CreateChatMessage(chat));
         return new LocalJoinResult(1, sessionToken, list);
     }
 
@@ -110,14 +121,20 @@ public sealed class RoomServer : ILocalServerBridge, IAsyncDisposable
         if (!_peers.TryGetValue(1, out var hostPeer))
             return;
 
-        if (message.Type == ControlMessageType.MuteState && message.IsMuted.HasValue)
+        switch (message.Type)
         {
-            hostPeer.IsMuted = message.IsMuted.Value;
-            _ = BroadcastControlAsync(ControlMessage.CreatePeerMuteChanged(1, hostPeer.IsMuted), excludePeerId: 1);
-        }
-        else if (message.Type == ControlMessageType.Leave)
-        {
-            LeaveLocal();
+            case ControlMessageType.MuteState when message.IsMuted.HasValue:
+                hostPeer.IsMuted = message.IsMuted.Value;
+                _ = BroadcastControlAsync(ControlMessage.CreatePeerMuteChanged(1, hostPeer.IsMuted), excludePeerId: 1);
+                break;
+
+            case ControlMessageType.ChatSend:
+                _ = PostChatAsync(hostPeer, message.Text, attachment: null);
+                break;
+
+            case ControlMessageType.Leave:
+                LeaveLocal();
+                break;
         }
     }
 
@@ -132,11 +149,7 @@ public sealed class RoomServer : ILocalServerBridge, IAsyncDisposable
         ForwardVoiceToOthers(senderPeerId: 1, raw, packet with { SessionToken = 0 });
     }
 
-    public void LeaveLocal()
-    {
-        if (_peers.TryRemove(1, out _))
-            _ = BroadcastControlAsync(ControlMessage.CreatePeerLeft(1), excludePeerId: 1);
-    }
+    public void LeaveLocal() => _ = RemovePeerAsync(1);
 
     private async Task AcceptLoopAsync(CancellationToken ct)
     {
@@ -177,7 +190,10 @@ public sealed class RoomServer : ILocalServerBridge, IAsyncDisposable
                 first = await ControlFraming.ReadAsync(stream, joinTimeout.Token).ConfigureAwait(false);
             }
 
-            if (first == null || first.Type != ControlMessageType.JoinRequest)
+            Interlocked.Decrement(ref _pendingHandshakes);
+            handshakePending = false;
+
+            if (first == null || (first.Type != ControlMessageType.JoinRequest && first.Type != ControlMessageType.DataHello))
             {
                 await TrySendRejected(stream, "Ожидался запрос входа (JoinRequest).", ct);
                 return;
@@ -185,12 +201,22 @@ public sealed class RoomServer : ILocalServerBridge, IAsyncDisposable
 
             if (first.ProtocolVersion != AudioConstants.ProtocolVersion)
             {
-                await TrySendRejected(stream, $"Несовместимая версия протокола: {first.ProtocolVersion}.", ct);
+                string reason = $"Несовместимая версия LanVoice (протокол {first.ProtocolVersion}, у хоста {AudioConstants.ProtocolVersion}). Обновите программу.";
+                if (first.Type == ControlMessageType.DataHello)
+                    await TrySendDataRejected(stream, reason, ct);
+                else
+                    await TrySendRejected(stream, reason, ct);
+                return;
+            }
+
+            if (first.Type == ControlMessageType.DataHello)
+            {
+                await HandleDataConnectionAsync(first, tcp, stream, ct).ConfigureAwait(false);
                 return;
             }
 
             // The peer is registered with its write lock already held, so no broadcast
-            // (PeerJoined / PeerMuteChanged / PeerLeft) can reach it before JoinAccepted.
+            // (PeerJoined / PeerMuteChanged / PeerLeft / ChatMessage) can reach it before JoinAccepted.
             lock (_idLock)
             {
                 if (_peers.Count < MaxPeers)
@@ -210,9 +236,6 @@ public sealed class RoomServer : ILocalServerBridge, IAsyncDisposable
                 }
             }
 
-            Interlocked.Decrement(ref _pendingHandshakes);
-            handshakePending = false;
-
             if (peer == null)
             {
                 await TrySendRejected(stream, $"Комната заполнена (максимум {MaxPeers} участников).", ct);
@@ -223,11 +246,15 @@ public sealed class RoomServer : ILocalServerBridge, IAsyncDisposable
             {
                 var allPeers = _peers.Values.OrderBy(p => p.PeerId).Select(p => p.ToPeerInfo()).ToList();
                 using var writeTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                writeTimeout.CancelAfter(ControlWriteTimeout);
+                writeTimeout.CancelAfter(TimeSpan.FromSeconds(10));
                 await ControlFraming.WriteAsync(
                     stream,
                     ControlMessage.CreateJoinAccepted(peer.PeerId, peer.SessionToken, allPeers),
                     writeTimeout.Token).ConfigureAwait(false);
+
+                // Chat history; a message posted concurrently may arrive twice — clients dedupe by MessageId.
+                foreach (var chat in SnapshotChatHistory())
+                    await ControlFraming.WriteAsync(stream, ControlMessage.CreateChatMessage(chat), writeTimeout.Token).ConfigureAwait(false);
             }
             finally
             {
@@ -255,6 +282,10 @@ public sealed class RoomServer : ILocalServerBridge, IAsyncDisposable
                         await BroadcastControlAsync(ControlMessage.CreatePeerMuteChanged(peer.PeerId, peer.IsMuted), excludePeerId: peer.PeerId).ConfigureAwait(false);
                         break;
 
+                    case ControlMessageType.ChatSend:
+                        await PostChatAsync(peer, msg.Text, attachment: null).ConfigureAwait(false);
+                        break;
+
                     case ControlMessageType.Leave:
                         return;
                 }
@@ -270,11 +301,58 @@ public sealed class RoomServer : ILocalServerBridge, IAsyncDisposable
             if (handshakePending)
                 Interlocked.Decrement(ref _pendingHandshakes);
 
-            if (peer != null && _peers.TryRemove(peer.PeerId, out _))
-                await BroadcastControlAsync(ControlMessage.CreatePeerLeft(peer.PeerId), excludePeerId: peer.PeerId).ConfigureAwait(false);
+            if (peer != null)
+                await RemovePeerAsync(peer.PeerId).ConfigureAwait(false);
 
             tcp.Dispose();
         }
+    }
+
+    private async Task RemovePeerAsync(ushort peerId)
+    {
+        if (!_peers.TryRemove(peerId, out var removed))
+            return;
+
+        removed.Tcp?.Dispose();
+        foreach (var data in removed.DataConnections.Keys)
+            data.Dispose();
+        EndStreamRelay(peerId);
+
+        await BroadcastControlAsync(ControlMessage.CreatePeerLeft(peerId), excludePeerId: peerId).ConfigureAwait(false);
+    }
+
+    private IReadOnlyList<ChatMessageInfo> SnapshotChatHistory()
+    {
+        lock (_chatLock)
+            return _chatHistory.ToList();
+    }
+
+    private async Task<ChatMessageInfo?> PostChatAsync(ConnectedPeer from, string? text, ChatAttachment? attachment)
+    {
+        string cleaned = (text ?? "").Replace("\r\n", "\n").Trim();
+        if (cleaned.Length > MaxChatTextLength)
+            cleaned = cleaned[..MaxChatTextLength];
+        if (cleaned.Length == 0 && attachment == null)
+            return null;
+
+        ChatMessageInfo chat;
+        lock (_chatLock)
+        {
+            chat = new ChatMessageInfo(
+                ++_nextMessageId,
+                from.PeerId,
+                from.Nickname,
+                cleaned,
+                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                attachment);
+            _chatHistory.Enqueue(chat);
+            while (_chatHistory.Count > ChatHistorySize)
+                _chatHistory.Dequeue();
+        }
+
+        // Everyone, the author included, gets the message from the server: one ordering for all.
+        await BroadcastControlAsync(ControlMessage.CreateChatMessage(chat), excludePeerId: 0).ConfigureAwait(false);
+        return chat;
     }
 
     private async Task UdpReceiveLoopAsync(CancellationToken ct)
@@ -344,24 +422,18 @@ public sealed class RoomServer : ILocalServerBridge, IAsyncDisposable
             var cutoff = DateTime.UtcNow.AddSeconds(-6);
             foreach (var kvp in _peers)
             {
-                if (kvp.Value.IsHost)
-                    continue;
-
-                if (kvp.Value.LastSeenUtc < cutoff)
-                {
-                    if (_peers.TryRemove(kvp.Key, out var stale))
-                    {
-                        stale.Tcp?.Dispose();
-                        await BroadcastControlAsync(ControlMessage.CreatePeerLeft(stale.PeerId), excludePeerId: stale.PeerId).ConfigureAwait(false);
-                    }
-                }
+                if (!kvp.Value.IsHost && kvp.Value.LastSeenUtc < cutoff)
+                    await RemovePeerAsync(kvp.Key).ConfigureAwait(false);
             }
         }
     }
 
     private Task BroadcastControlAsync(ControlMessage message, ushort excludePeerId)
     {
-        var ct = _cts?.Token ?? CancellationToken.None;
+        CancellationToken ct;
+        try { ct = _cts?.Token ?? CancellationToken.None; }
+        catch (ObjectDisposedException) { return Task.CompletedTask; }
+
         var sends = _peers
             .Where(kvp => kvp.Key != excludePeerId)
             .Select(kvp => SendToPeerAsync(kvp.Value, message, ct))
@@ -475,9 +547,15 @@ public sealed class RoomServer : ILocalServerBridge, IAsyncDisposable
         _udpClient?.Dispose();
 
         foreach (var peer in _peers.Values)
+        {
             peer.Tcp?.Dispose();
+            foreach (var data in peer.DataConnections.Keys)
+                data.Dispose();
+        }
 
         _peers.Clear();
+        foreach (var publisherId in _streams.Keys)
+            EndStreamRelay(publisherId);
 
         var tasks = new[] { _tcpAcceptLoop, _udpReceiveLoop, _watchdogLoop }
             .OfType<Task>()
@@ -490,6 +568,8 @@ public sealed class RoomServer : ILocalServerBridge, IAsyncDisposable
         _cts = null;
         _tcpListener = null;
         _udpClient = null;
+
+        DeleteStorage();
     }
 
     public async ValueTask DisposeAsync() => await StopAsync().ConfigureAwait(false);
