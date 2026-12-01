@@ -101,7 +101,14 @@ public static class ControlFraming
         if (payloadRead < length)
             return null;
 
-        return JsonSerializer.Deserialize<ControlMessage>(payload, JsonOptions);
+        try
+        {
+            return JsonSerializer.Deserialize<ControlMessage>(payload, JsonOptions);
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidDataException("Malformed control message JSON.", ex);
+        }
     }
 
     private static async Task<int> ReadExactAsync(Stream stream, byte[] buffer, CancellationToken ct)

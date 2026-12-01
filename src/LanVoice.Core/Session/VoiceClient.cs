@@ -19,6 +19,9 @@ public sealed class VoiceClient : IAsyncDisposable
 {
     private sealed class RemotePeerAudioState : IDisposable
     {
+        private readonly object _codecLock = new();
+        private bool _disposed;
+
         public required ushort PeerId { get; init; }
         public required string Nickname { get; set; }
         public required bool IsHost { get; init; }
@@ -29,7 +32,45 @@ public sealed class VoiceClient : IAsyncDisposable
         public OpusCodec Decoder { get; } = new();
         public float[] ScratchFrame { get; } = new float[AudioConstants.FrameSamples];
 
-        public void Dispose() => Decoder.Dispose();
+        public bool DecodeFrame(byte[] payload) => DecodeCore(payload, decodeFec: false, plc: false);
+
+        public bool DecodeFecFrame(byte[] nextPayload) => DecodeCore(nextPayload, decodeFec: true, plc: false);
+
+        public bool DecodePlcFrame() => DecodeCore(ReadOnlySpan<byte>.Empty, decodeFec: false, plc: true);
+
+        private bool DecodeCore(ReadOnlySpan<byte> payload, bool decodeFec, bool plc)
+        {
+            lock (_codecLock)
+            {
+                if (_disposed)
+                    return false;
+
+                try
+                {
+                    if (plc)
+                        Decoder.DecodeConcealment(ScratchFrame);
+                    else
+                        Decoder.Decode(payload, ScratchFrame, decodeFec);
+                    return true;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (_codecLock)
+            {
+                if (_disposed)
+                    return;
+
+                _disposed = true;
+                Decoder.Dispose();
+            }
+        }
     }
 
     private readonly ConcurrentDictionary<ushort, RemotePeerAudioState> _remotePeers = new();
@@ -64,6 +105,7 @@ public sealed class VoiceClient : IAsyncDisposable
     private volatile int _rttMs;
     private string _localNickname = "Я";
     private bool _localIsHost;
+    private bool _encoderDisposed;
 
     public event Action? ParticipantsChanged;
     public event Action<int>? RttUpdated;
@@ -275,6 +317,9 @@ public sealed class VoiceClient : IAsyncDisposable
         uint ts;
         lock (_encodeLock)
         {
+            if (_encoderDisposed)
+                return;
+
             encodedLen = _encoder.Encode(mono48kSamples, opusBuf);
             seq = _txSequence++;
             ts = _txTimestamp;
@@ -302,30 +347,18 @@ public sealed class VoiceClient : IAsyncDisposable
             switch (pop.Status)
             {
                 case JitterPopStatus.Frame when pop.Payload != null:
-                    try
-                    {
-                        peer.Decoder.Decode(pop.Payload, peer.ScratchFrame);
+                    if (peer.DecodeFrame(pop.Payload))
                         activeInputs.Add(new MixerInput(peer.ScratchFrame, peer.Volume));
-                    }
-                    catch { /* Drop malformed frame */ }
                     break;
 
                 case JitterPopStatus.MissingWithFec when pop.NextPayloadForFec != null:
-                    try
-                    {
-                        peer.Decoder.Decode(pop.NextPayloadForFec, peer.ScratchFrame, decodeFec: true);
+                    if (peer.DecodeFecFrame(pop.NextPayloadForFec))
                         activeInputs.Add(new MixerInput(peer.ScratchFrame, peer.Volume));
-                    }
-                    catch { }
                     break;
 
                 case JitterPopStatus.Missing:
-                    try
-                    {
-                        peer.Decoder.DecodeConcealment(peer.ScratchFrame);
+                    if (peer.DecodePlcFrame())
                         activeInputs.Add(new MixerInput(peer.ScratchFrame, peer.Volume));
-                    }
-                    catch { }
                     break;
             }
         }
@@ -527,6 +560,10 @@ public sealed class VoiceClient : IAsyncDisposable
         {
             return;
         }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
 
         try
         {
@@ -537,7 +574,8 @@ public sealed class VoiceClient : IAsyncDisposable
         catch (OperationCanceledException) { }
         finally
         {
-            _tcpWriteLock.Release();
+            try { _tcpWriteLock.Release(); }
+            catch (ObjectDisposedException) { }
         }
     }
 
@@ -613,7 +651,14 @@ public sealed class VoiceClient : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         await DisconnectAsync().ConfigureAwait(false);
-        _encoder.Dispose();
+        lock (_encodeLock)
+        {
+            if (!_encoderDisposed)
+            {
+                _encoderDisposed = true;
+                _encoder.Dispose();
+            }
+        }
         _tcpWriteLock.Dispose();
     }
 }

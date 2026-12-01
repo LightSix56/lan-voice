@@ -47,6 +47,21 @@ public class ProtocolSerializationTests
     }
 
     [Fact]
+    public async Task ControlFraming_ThrowsInvalidDataExceptionOnMalformedJson()
+    {
+        byte[] badJson = "{not-valid-json"u8.ToArray();
+        await using var ms = new MemoryStream();
+        var lenBytes = new byte[4];
+        BinaryPrimitives.WriteInt32LittleEndian(lenBytes, badJson.Length);
+        await ms.WriteAsync(lenBytes);
+        await ms.WriteAsync(badJson);
+        ms.Position = 0;
+
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            ControlFraming.ReadAsync(ms, CancellationToken.None));
+    }
+
+    [Fact]
     public void VoicePacketCodec_RoundTripsValidPacketAndKeepalive()
     {
         byte[] opus = [1, 2, 3, 4, 5, 6];

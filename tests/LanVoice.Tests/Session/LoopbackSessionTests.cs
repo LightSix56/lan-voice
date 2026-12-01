@@ -202,4 +202,54 @@ public class LoopbackSessionTests
             await Task.WhenAll(stopTask, disposeTask).WaitAsync(TimeSpan.FromSeconds(3));
         }
     }
+
+    [Fact]
+    public async Task ConcurrentAudioCallbacksAndDispose_CompletesCleanlyWithoutObjectDisposedException()
+    {
+        float[] tone = new float[AudioConstants.FrameSamples];
+        for (int i = 0; i < tone.Length; i++)
+            tone[i] = 0.45f * MathF.Sin(2f * MathF.PI * 440f * i / AudioConstants.SampleRate);
+
+        for (int i = 0; i < 10; i++)
+        {
+            await using var server = new RoomServer(IPAddress.Loopback, port: 0);
+            await server.StartAsync();
+
+            await using var hostClient = new VoiceClient();
+            hostClient.VadThresholdPercent = 10;
+            await hostClient.ConnectLocalAsync(server, $"Host{i}");
+
+            var remoteClient = new VoiceClient();
+            remoteClient.VadThresholdPercent = 10;
+            await remoteClient.ConnectRemoteAsync(IPAddress.Loopback, IPAddress.Loopback, server.BoundPort, $"AudioRace{i}");
+
+            var deadline = DateTime.UtcNow.AddSeconds(2);
+            while (DateTime.UtcNow < deadline && remoteClient.GetParticipants().Count < 2)
+                await Task.Delay(10);
+
+            // Seed jitter buffer with real Opus frames from host
+            for (int f = 0; f < 4; f++)
+                hostClient.SubmitCaptureFrame(tone);
+
+            using var stopAudioCts = new CancellationTokenSource();
+            var captureTask = Task.Run(() =>
+            {
+                while (!stopAudioCts.IsCancellationRequested)
+                    remoteClient.SubmitCaptureFrame(tone);
+            });
+            var playbackTask = Task.Run(() =>
+            {
+                float[] output = new float[AudioConstants.FrameSamples];
+                while (!stopAudioCts.IsCancellationRequested)
+                    remoteClient.ReadMixedOutputFrame(output);
+            });
+
+            await Task.Delay(15);
+            var disposeTask = remoteClient.DisposeAsync().AsTask();
+            await disposeTask.WaitAsync(TimeSpan.FromSeconds(3));
+
+            stopAudioCts.Cancel();
+            await Task.WhenAll(captureTask, playbackTask).WaitAsync(TimeSpan.FromSeconds(3));
+        }
+    }
 }
