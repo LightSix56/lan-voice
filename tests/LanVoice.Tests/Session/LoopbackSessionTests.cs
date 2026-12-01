@@ -1,0 +1,120 @@
+using System.Net;
+using LanVoice.Core.Audio;
+using LanVoice.Core.Session;
+
+namespace LanVoice.Tests.Session;
+
+public class LoopbackSessionTests
+{
+    [Fact]
+    public async Task HostAndRemoteClient_ExchangeRealOpusAudioAndControlStateOverLoopback()
+    {
+        await using var server = new RoomServer(IPAddress.Loopback, port: 0);
+        await server.StartAsync();
+
+        await using var hostClient = new VoiceClient();
+        await hostClient.ConnectLocalAsync(server, "HostUser");
+
+        await using var remoteClient = new VoiceClient();
+        await remoteClient.ConnectRemoteAsync(IPAddress.Loopback, IPAddress.Loopback, server.BoundPort, "FriendUser");
+
+        // Wait until both see 2 participants
+        var deadline = DateTime.UtcNow.AddSeconds(3);
+        while (DateTime.UtcNow < deadline &&
+               (hostClient.GetParticipants().Count < 2 || remoteClient.GetParticipants().Count < 2))
+        {
+            await Task.Delay(25);
+        }
+
+        Assert.Equal(2, hostClient.GetParticipants().Count);
+        Assert.Equal(2, remoteClient.GetParticipants().Count);
+
+        // Configure low threshold so synthetic 440Hz sine activates VAD
+        hostClient.VadThresholdPercent = 10;
+        remoteClient.VadThresholdPercent = 10;
+
+        float[] tone = new float[AudioConstants.FrameSamples];
+        for (int i = 0; i < tone.Length; i++)
+            tone[i] = 0.45f * MathF.Sin(2f * MathF.PI * 440f * i / AudioConstants.SampleRate);
+
+        // Host speaks 10 frames (200 ms) -> Remote should receive and decode non-silent audio
+        for (int f = 0; f < 10; f++)
+        {
+            hostClient.SubmitCaptureFrame(tone);
+            await Task.Delay(15);
+        }
+
+        float[] output = new float[AudioConstants.FrameSamples];
+        double maxRms = 0;
+        for (int poll = 0; poll < 20; poll++)
+        {
+            remoteClient.ReadMixedOutputFrame(output);
+            double rms = Math.Sqrt(output.Average(s => (double)s * s));
+            if (rms > maxRms) maxRms = rms;
+            if (maxRms > 0.05) break;
+            await Task.Delay(20);
+        }
+
+        Assert.True(maxRms > 0.05, $"Expected remote client to receive Opus audio from host, maxRms={maxRms}");
+
+        // Verify Mute state propagates
+        await remoteClient.SetMutedAsync(true);
+        deadline = DateTime.UtcNow.AddSeconds(2);
+        while (DateTime.UtcNow < deadline && !hostClient.GetParticipants().Single(p => p.PeerId == remoteClient.LocalPeerId).IsMuted)
+            await Task.Delay(20);
+
+        Assert.True(hostClient.GetParticipants().Single(p => p.PeerId == remoteClient.LocalPeerId).IsMuted);
+
+        // Verify Deafen silences ReadMixedOutputFrame
+        remoteClient.SetDeafened(true);
+        for (int f = 0; f < 5; f++)
+            hostClient.SubmitCaptureFrame(tone);
+        await Task.Delay(60);
+        remoteClient.ReadMixedOutputFrame(output);
+        Assert.All(output, s => Assert.Equal(0f, s));
+    }
+
+    [Fact]
+    public async Task RemoteClient_LeavesCleanlyAndNotifiesHost()
+    {
+        await using var server = new RoomServer(IPAddress.Loopback, port: 0);
+        await server.StartAsync();
+
+        await using var hostClient = new VoiceClient();
+        await hostClient.ConnectLocalAsync(server, "HostUser");
+
+        var remoteClient = new VoiceClient();
+        await remoteClient.ConnectRemoteAsync(IPAddress.Loopback, IPAddress.Loopback, server.BoundPort, "LeavingFriend");
+
+        await Task.Delay(150);
+        Assert.Equal(2, hostClient.GetParticipants().Count);
+
+        await remoteClient.DisposeAsync();
+
+        var deadline = DateTime.UtcNow.AddSeconds(2);
+        while (DateTime.UtcNow < deadline && hostClient.GetParticipants().Count > 1)
+            await Task.Delay(20);
+
+        Assert.Single(hostClient.GetParticipants());
+    }
+
+    [Fact]
+    public async Task RemoteClient_FiresDisconnectedWhenServerStops()
+    {
+        await using var server = new RoomServer(IPAddress.Loopback, port: 0);
+        await server.StartAsync();
+
+        await using var remoteClient = new VoiceClient();
+        var disconnectedReason = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        remoteClient.Disconnected += reason => disconnectedReason.TrySetResult(reason);
+
+        await remoteClient.ConnectRemoteAsync(IPAddress.Loopback, IPAddress.Loopback, server.BoundPort, "StoppingServerFriend");
+        Assert.True(remoteClient.IsConnected);
+
+        await server.StopAsync();
+
+        var reason = await disconnectedReason.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.False(string.IsNullOrWhiteSpace(reason));
+        Assert.False(remoteClient.IsConnected);
+    }
+}
