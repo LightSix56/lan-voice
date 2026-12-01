@@ -77,11 +77,15 @@ public sealed class StreamViewerWindow : Window
 
     public ushort PublisherId { get; }
 
+    /// <summary>True once the stream has finished or failed; a new "Смотреть" click should open a fresh window.</summary>
+    public bool IsEnded { get; private set; }
+
     private async Task RunAsync()
     {
         try
         {
             await _client.WatchStreamAsync(_publisherId, OnFrame, _cts.Token);
+            IsEnded = true;
             _overlay.Text = "Трансляция завершена.";
             _overlay.Visibility = Visibility.Visible;
         }
@@ -90,6 +94,7 @@ public sealed class StreamViewerWindow : Window
         }
         catch (Exception ex)
         {
+            IsEnded = true;
             _overlay.Text = $"Не удалось открыть трансляцию:\n{ex.Message}";
             _overlay.Visibility = Visibility.Visible;
         }

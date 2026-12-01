@@ -195,7 +195,7 @@ public class MainWindowEndToEndTests
             Assert.True(guestShare.TrySendFrame(MakeJpeg(Color.FromRgb(124, 58, 237), "Экран гостя 1")));
 
             vm.WatchStream(guestItem);
-            var viewer = Application.Current.Windows.OfType<LanVoice.App.Views.StreamViewerWindow>().Single();
+            var viewer = Application.Current!.Windows.OfType<LanVoice.App.Views.StreamViewerWindow>().Single();
             viewer.Left = -4000;
             await Task.Delay(800);
             await WaitUntil(() => guestShare.TrySendFrame(MakeJpeg(Color.FromRgb(16, 185, 129), "Экран гостя 2")), "second frame accepted");

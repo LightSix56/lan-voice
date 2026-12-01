@@ -674,7 +674,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         if (!participant.CanWatch)
             return;
 
-        if (_viewers.TryGetValue(participant.PeerId, out var existing))
+        if (_viewers.TryGetValue(participant.PeerId, out var existing) && existing.IsEnded)
+        {
+            // The participant restarted the stream: replace the finished window.
+            _viewers.Remove(participant.PeerId);
+            existing.Close();
+        }
+        else if (existing != null)
         {
             if (existing.WindowState == WindowState.Minimized)
                 existing.WindowState = WindowState.Normal;
