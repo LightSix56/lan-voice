@@ -107,7 +107,7 @@
                         </Grid.ColumnDefinitions>
                         <TextBlock Text="Порт:" VerticalAlignment="Center" Foreground="#9CA3AF" Margin="0,0,8,0"/>
                         <TextBox Grid.Column="1" Text="{Binding PortInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0"/>
-                        <Button Grid.Column="2" Content="Создать комнату" Click="CreateRoom_Click"/>
+                        <Button Grid.Column="2" Content="Создать комнату" Click="CreateRoom_Click" IsEnabled="{Binding IsNotBusy}"/>
                     </Grid>
 
                     <!-- Вкладка Подключение -->
@@ -118,7 +118,7 @@
                         </Grid.ColumnDefinitions>
                         <TextBox Grid.Column="0" Text="{Binding HostAddressInput, UpdateSourceTrigger=PropertyChanged}"
                                  ToolTip="Например: 26.142.88.15 или 26.142.88.15:7777" Margin="0,0,8,0"/>
-                        <Button Grid.Column="1" Content="Войти" Click="JoinRoom_Click"/>
+                        <Button Grid.Column="1" Content="Войти" Click="JoinRoom_Click" IsEnabled="{Binding IsNotBusy}"/>
                     </Grid>
                 </StackPanel>
 
@@ -132,7 +132,7 @@
                         </Grid.ColumnDefinitions>
                         <Button Grid.Column="0" Content="Копировать Radmin IP" Background="#2A303D" Click="CopyAddress_Click"
                                 Visibility="{Binding HasCopyAddress, Converter={StaticResource BoolToVis}}" Margin="0,0,8,0"/>
-                        <Button Grid.Column="1" Content="Отключиться" Background="#DC2626" Click="LeaveRoom_Click"/>
+                        <Button Grid.Column="1" Content="Отключиться" Background="#DC2626" Click="LeaveRoom_Click" IsEnabled="{Binding IsNotBusy}"/>
                     </Grid>
                 </StackPanel>
             </StackPanel>

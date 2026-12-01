@@ -38,4 +38,21 @@ public class AppSettingsTests
             if (File.Exists(tempFile)) File.Delete(tempFile);
         }
     }
+
+    [Fact]
+    public void Save_DoesNotThrow_WhenTargetPathIsUnwritable()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"lanvoice-dir-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var settings = new AppSettings { Nickname = "TestUser", Port = 7777 };
+            var ex = Record.Exception(() => AppSettingsStore.Save(settings, tempDir));
+            Assert.Null(ex);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
 }

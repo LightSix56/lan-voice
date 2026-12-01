@@ -12,6 +12,7 @@ public sealed class WasapiAudioEngine : IDisposable
 #pragma warning disable CS0618 // NAudio 3.3.0 marks WasapiCapture/WasapiOut obsolete; intentionally used here for synchronous ISampleProvider/event-sync integration.
     private sealed class CapturePipeline : IDisposable
     {
+        private readonly MMDevice _device;
         private readonly WasapiCapture _capture;
         private readonly BufferedWaveProvider _buffer;
         private readonly ISampleProvider _resampledMono48k;
@@ -22,43 +23,60 @@ public sealed class WasapiAudioEngine : IDisposable
 
         public CapturePipeline(MMDevice device, Action<float[]> onFrameReady, Action<string> onError)
         {
+            _device = device;
             _onFrameReady = onFrameReady;
-            _capture = new WasapiCapture(device, useEventSync: true, audioBufferMillisecondsLength: 20);
-            var wf = _capture.WaveFormat;
+            WasapiCapture? capture = null;
 
-            _buffer = new BufferedWaveProvider(wf)
+            try
             {
-                DiscardOnBufferOverflow = true,
-                ReadFully = false
-            };
+                capture = new WasapiCapture(device, useEventSync: true, audioBufferMillisecondsLength: 20);
+                var wf = capture.WaveFormat;
 
-            ISampleProvider sample = _buffer.ToSampleProvider();
-            if (wf.Channels == 2)
-                sample = sample.ToMono();
-            else if (wf.Channels > 2)
-                sample = new MultiplexingSampleProvider([sample], 1);
+                _buffer = new BufferedWaveProvider(wf)
+                {
+                    DiscardOnBufferOverflow = true,
+                    ReadFully = false
+                };
 
-            if (wf.SampleRate != AudioConstants.SampleRate)
-                sample = new WdlResamplingSampleProvider(sample, AudioConstants.SampleRate);
+                ISampleProvider sample = _buffer.ToSampleProvider();
+                if (wf.Channels == 2)
+                    sample = sample.ToMono();
+                else if (wf.Channels > 2)
+                    sample = new MultiplexingSampleProvider([sample], 1);
 
-            _resampledMono48k = sample;
+                if (wf.SampleRate != AudioConstants.SampleRate)
+                    sample = new WdlResamplingSampleProvider(sample, AudioConstants.SampleRate);
 
-            _capture.DataAvailable += (_, args) =>
+                _resampledMono48k = sample;
+
+                capture.DataAvailable += (_, args) =>
+                {
+                    if (args.BytesRecorded <= 0)
+                        return;
+
+                    _buffer.AddSamples(args.BufferSpan);
+                    DrainFrames();
+                };
+
+                capture.RecordingStopped += (_, args) =>
+                {
+                    if (args.Exception != null)
+                        onError($"Ошибка микрофона: {args.Exception.Message}");
+                };
+
+                capture.StartRecording();
+                _capture = capture;
+            }
+            catch
             {
-                if (args.BytesRecorded <= 0)
-                    return;
-
-                _buffer.AddSamples(args.BufferSpan);
-                DrainFrames();
-            };
-
-            _capture.RecordingStopped += (_, args) =>
-            {
-                if (args.Exception != null)
-                    onError($"Ошибка микрофона: {args.Exception.Message}");
-            };
-
-            _capture.StartRecording();
+                if (capture != null)
+                {
+                    try { capture.StopRecording(); } catch { }
+                    capture.Dispose();
+                }
+                _device.Dispose();
+                throw;
+            }
         }
 
         private void DrainFrames()
@@ -85,6 +103,7 @@ public sealed class WasapiAudioEngine : IDisposable
         {
             try { _capture.StopRecording(); } catch { }
             _capture.Dispose();
+            _device.Dispose();
         }
     }
 
@@ -130,6 +149,7 @@ public sealed class WasapiAudioEngine : IDisposable
 
     private CapturePipeline? _capturePipeline;
     private WasapiOut? _wasapiOut;
+    private MMDevice? _outputDevice;
 
     public WasapiAudioEngine(
         Action<float[]> onCaptureFrame,
@@ -144,15 +164,18 @@ public sealed class WasapiAudioEngine : IDisposable
     public static (List<AudioDeviceItem> Inputs, List<AudioDeviceItem> Outputs) EnumerateDevices()
     {
         using var enumerator = new MMDeviceEnumerator();
-        var inputs = enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active)
-            .Select(d => new AudioDeviceItem(d.ID, d.FriendlyName))
-            .ToList();
+        return (EnumerateFlow(enumerator, DataFlow.Capture), EnumerateFlow(enumerator, DataFlow.Render));
+    }
 
-        var outputs = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active)
-            .Select(d => new AudioDeviceItem(d.ID, d.FriendlyName))
-            .ToList();
-
-        return (inputs, outputs);
+    private static List<AudioDeviceItem> EnumerateFlow(MMDeviceEnumerator enumerator, DataFlow flow)
+    {
+        var items = new List<AudioDeviceItem>();
+        foreach (var device in enumerator.EnumerateAudioEndPoints(flow, DeviceState.Active))
+        {
+            using (device)
+                items.Add(new AudioDeviceItem(device.ID, device.FriendlyName));
+        }
+        return items;
     }
 
     public void StartInput(string? deviceId)
@@ -185,21 +208,21 @@ public sealed class WasapiAudioEngine : IDisposable
     {
         lock (_lock)
         {
-            try { _wasapiOut?.Stop(); } catch { }
-            _wasapiOut?.Dispose();
-            _wasapiOut = null;
+            StopOutputLocked();
 
+            MMDevice? device = null;
+            WasapiOut? wasapiOut = null;
             try
             {
                 using var enumerator = new MMDeviceEnumerator();
-                var device = ResolveDevice(enumerator, DataFlow.Render, deviceId);
+                device = ResolveDevice(enumerator, DataFlow.Render, deviceId);
                 if (device == null)
                 {
                     _onAudioError("Не найдено активное устройство вывода звука.");
                     return;
                 }
 
-                var wasapiOut = new WasapiOut(device, AudioClientShareMode.Shared, useEventSync: true, latency: 40);
+                wasapiOut = new WasapiOut(device, AudioClientShareMode.Shared, useEventSync: true, latency: 40);
                 using var audioClient = device.CreateAudioClient();
                 var targetFmt = audioClient.MixFormat;
 
@@ -226,12 +249,27 @@ public sealed class WasapiAudioEngine : IDisposable
                 wasapiOut.Init(provider);
                 wasapiOut.Play();
                 _wasapiOut = wasapiOut;
+                _outputDevice = device;
+                wasapiOut = null;
+                device = null;
             }
             catch (Exception ex)
             {
+                try { wasapiOut?.Stop(); } catch { }
+                wasapiOut?.Dispose();
+                device?.Dispose();
                 _onAudioError($"Не удалось открыть устройство вывода: {ex.Message}");
             }
         }
+    }
+
+    private void StopOutputLocked()
+    {
+        try { _wasapiOut?.Stop(); } catch { }
+        _wasapiOut?.Dispose();
+        _wasapiOut = null;
+        _outputDevice?.Dispose();
+        _outputDevice = null;
     }
 
     private static MMDevice? ResolveDevice(MMDeviceEnumerator enumerator, DataFlow flow, string? deviceId)
@@ -243,6 +281,7 @@ public sealed class WasapiAudioEngine : IDisposable
                 var specific = enumerator.GetDevice(deviceId);
                 if (specific.State == DeviceState.Active)
                     return specific;
+                specific.Dispose();
             }
             catch { /* Fall back to default */ }
         }
@@ -260,10 +299,7 @@ public sealed class WasapiAudioEngine : IDisposable
         {
             _capturePipeline?.Dispose();
             _capturePipeline = null;
-
-            try { _wasapiOut?.Stop(); } catch { }
-            _wasapiOut?.Dispose();
-            _wasapiOut = null;
+            StopOutputLocked();
         }
     }
 #pragma warning restore CS0618

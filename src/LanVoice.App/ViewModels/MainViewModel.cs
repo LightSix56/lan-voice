@@ -3,6 +3,7 @@ using System.ComponentModel;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Threading;
 using LanVoice.App.Audio;
@@ -81,7 +82,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private readonly AppSettings _settings;
     private readonly VoiceClient _voiceClient = new();
     private readonly WasapiAudioEngine _audioEngine;
+    private readonly SemaphoreSlim _roomLock = new(1, 1);
     private RoomServer? _roomServer;
+    private int _disposed;
 
     private NetworkEndpointOption? _selectedInterface;
     private AudioDeviceItem? _selectedInputDevice;
@@ -89,6 +92,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private string _nickname;
     private string _hostAddressInput;
     private string _portInput;
+    private string _connectedTargetDisplay = "";
     private bool _isHostTab = true;
     private bool _isInRoom;
     private bool _isBusy;
@@ -196,10 +200,20 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public bool IsHostTab
     {
         get => _isHostTab;
-        set { _isHostTab = value; OnPropertyChanged(); OnPropertyChanged(nameof(IsJoinTab)); }
+        set
+        {
+            if (_isHostTab == value) return;
+            _isHostTab = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(IsJoinTab));
+        }
     }
 
-    public bool IsJoinTab => !_isHostTab;
+    public bool IsJoinTab
+    {
+        get => !_isHostTab;
+        set => IsHostTab = !value;
+    }
 
     public bool IsInRoom
     {
@@ -212,8 +226,16 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public bool IsBusy
     {
         get => _isBusy;
-        private set { _isBusy = value; OnPropertyChanged(); }
+        private set
+        {
+            if (_isBusy == value) return;
+            _isBusy = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(IsNotBusy));
+        }
     }
+
+    public bool IsNotBusy => !_isBusy;
 
     public string RoomBadgeText
     {
@@ -312,94 +334,124 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public async Task CreateRoomAsync()
     {
         if (IsInRoom || IsBusy) return;
-        if (SelectedInterface == null)
-        {
-            StatusMessage = "Выберите сетевой интерфейс.";
-            return;
-        }
-        if (!int.TryParse(PortInput.Trim(), out int port) || port < 1024 || port > 65535)
-        {
-            StatusMessage = "Укажите корректный порт (1024–65535).";
-            return;
-        }
-
-        IsBusy = true;
+        if (!await TryEnterRoomLockAsync()) return;
         try
         {
-            _settings.Port = port;
-            SaveSettings();
+            if (IsInRoom || IsBusy) return;
+            if (SelectedInterface == null)
+            {
+                StatusMessage = "Выберите сетевой интерфейс.";
+                return;
+            }
+            if (!int.TryParse(PortInput.Trim(), out int port) || port < 1024 || port > 65535)
+            {
+                StatusMessage = "Укажите корректный порт (1024–65535).";
+                return;
+            }
 
-            _roomServer = new RoomServer(SelectedInterface.Address, port);
-            await _roomServer.StartAsync();
-            await _voiceClient.ConnectLocalAsync(_roomServer, Nickname);
+            IsBusy = true;
+            try
+            {
+                _settings.Port = port;
+                SaveSettings();
 
-            string addr = $"{SelectedInterface.Address}:{_roomServer.BoundPort}";
-            CopyAddressText = addr;
-            RoomBadgeText = $"Комната создана: {addr}";
-            IsInRoom = true;
-            StatusMessage = "Комната активна. Отправьте IP другу.";
-        }
-        catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
-        {
-            StatusMessage = $"Порт {port} уже занят — укажите другой порт.";
-            await CleanupRoomAsync();
-        }
-        catch (Exception ex)
-        {
-            StatusMessage = $"Не удалось создать комнату: {ex.Message}";
-            await CleanupRoomAsync();
+                _roomServer = new RoomServer(SelectedInterface.Address, port);
+                await _roomServer.StartAsync();
+                await _voiceClient.ConnectLocalAsync(_roomServer, Nickname);
+
+                string addr = $"{SelectedInterface.Address}:{_roomServer.BoundPort}";
+                _connectedTargetDisplay = "";
+                CopyAddressText = addr;
+                RoomBadgeText = $"Комната создана: {addr}";
+                IsInRoom = true;
+                StatusMessage = "Комната активна. Отправьте IP другу.";
+            }
+            catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
+            {
+                StatusMessage = $"Порт {port} уже занят — укажите другой порт.";
+                await CleanupRoomAsync();
+            }
+            catch (Exception ex)
+            {
+                StatusMessage = $"Не удалось создать комнату: {ex.Message}";
+                await CleanupRoomAsync();
+            }
+            finally
+            {
+                IsBusy = false;
+            }
         }
         finally
         {
-            IsBusy = false;
+            ReleaseRoomLockSafely();
         }
     }
 
     public async Task JoinRoomAsync()
     {
         if (IsInRoom || IsBusy) return;
-        if (SelectedInterface == null)
-        {
-            StatusMessage = "Выберите сетевой интерфейс.";
-            return;
-        }
-        if (!TryParseHostPort(HostAddressInput, AudioConstants.DefaultPort, out var hostIp, out int port))
-        {
-            StatusMessage = "Введите корректный IP хоста (например, 26.14.55.12 или 26.14.55.12:7777).";
-            return;
-        }
-
-        IsBusy = true;
-        StatusMessage = $"Подключение к {hostIp}:{port}...";
+        if (!await TryEnterRoomLockAsync()) return;
         try
         {
-            await _voiceClient.ConnectRemoteAsync(SelectedInterface.Address, hostIp!, port, Nickname);
-            CopyAddressText = "";
-            RoomBadgeText = $"Подключено к {hostIp}:{port} (пинг: 0 мс)";
-            IsInRoom = true;
-            StatusMessage = "Связь установлена.";
-        }
-        catch (Exception ex)
-        {
-            StatusMessage = $"Ошибка подключения: {ex.Message}";
+            if (IsInRoom || IsBusy) return;
+            if (SelectedInterface == null)
+            {
+                StatusMessage = "Выберите сетевой интерфейс.";
+                return;
+            }
+            if (!TryParseHostPort(HostAddressInput, AudioConstants.DefaultPort, out var hostIp, out int port))
+            {
+                StatusMessage = "Введите корректный IP хоста (например, 26.14.55.12 или 26.14.55.12:7777).";
+                return;
+            }
+
+            IsBusy = true;
+            StatusMessage = $"Подключение к {hostIp}:{port}...";
+            try
+            {
+                await _voiceClient.ConnectRemoteAsync(SelectedInterface.Address, hostIp!, port, Nickname);
+                _connectedTargetDisplay = $"{hostIp}:{port}";
+                CopyAddressText = "";
+                RoomBadgeText = $"Подключено к {_connectedTargetDisplay} (пинг: 0 мс)";
+                IsInRoom = true;
+                StatusMessage = "Связь установлена.";
+            }
+            catch (Exception ex)
+            {
+                StatusMessage = $"Ошибка подключения: {ex.Message}";
+            }
+            finally
+            {
+                IsBusy = false;
+            }
         }
         finally
         {
-            IsBusy = false;
+            ReleaseRoomLockSafely();
         }
     }
 
     public async Task LeaveRoomAsync()
     {
-        IsBusy = true;
+        if (IsBusy) return;
+        if (!await TryEnterRoomLockAsync()) return;
         try
         {
-            await CleanupRoomAsync();
-            StatusMessage = "Вы вышли из комнаты.";
+            if (IsBusy) return;
+            IsBusy = true;
+            try
+            {
+                await CleanupRoomAsync();
+                StatusMessage = "Вы вышли из комнаты.";
+            }
+            finally
+            {
+                IsBusy = false;
+            }
         }
         finally
         {
-            IsBusy = false;
+            ReleaseRoomLockSafely();
         }
     }
 
@@ -420,14 +472,29 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public void CopyHostAddress()
     {
         if (string.IsNullOrEmpty(CopyAddressText)) return;
-        Clipboard.SetText(CopyAddressText);
-        StatusMessage = $"Адрес {CopyAddressText} скопирован.";
+        try
+        {
+            Clipboard.SetText(CopyAddressText);
+            StatusMessage = $"Адрес {CopyAddressText} скопирован.";
+        }
+        catch (ExternalException)
+        {
+            StatusMessage = "Не удалось скопировать адрес: буфер обмена занят.";
+        }
     }
 
     private async Task HandleUnexpectedDisconnectAsync(string reason)
     {
-        await CleanupRoomAsync();
-        StatusMessage = reason;
+        if (!await TryEnterRoomLockAsync()) return;
+        try
+        {
+            await CleanupRoomAsync();
+            StatusMessage = reason;
+        }
+        finally
+        {
+            ReleaseRoomLockSafely();
+        }
     }
 
     private async Task CleanupRoomAsync()
@@ -440,6 +507,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
 
         IsInRoom = false;
+        _connectedTargetDisplay = "";
         CopyAddressText = "";
         RoomBadgeText = "";
         if (_dispatcher.CheckAccess())
@@ -491,8 +559,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     private void UpdateRoomBanner(int rtt)
     {
-        if (_roomServer == null && IsInRoom)
-            RoomBadgeText = $"Подключено к {HostAddressInput.Trim()} (пинг: {rtt} мс)";
+        if (_roomServer == null && IsInRoom && !string.IsNullOrEmpty(_connectedTargetDisplay))
+            RoomBadgeText = $"Подключено к {_connectedTargetDisplay} (пинг: {rtt} мс)";
     }
 
     private static bool TryParseHostPort(string raw, int defaultPort, out IPAddress? ip, out int port)
@@ -509,20 +577,73 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             string portPart = trimmed[(colon + 1)..];
             if (!int.TryParse(portPart, out port) || port < 1 || port > 65535)
                 return false;
-            return IPAddress.TryParse(ipPart, out ip);
+            return IPAddress.TryParse(ipPart, out ip) && ip.AddressFamily == AddressFamily.InterNetwork;
         }
 
-        return IPAddress.TryParse(trimmed, out ip);
+        return IPAddress.TryParse(trimmed, out ip) && ip.AddressFamily == AddressFamily.InterNetwork;
+    }
+
+    private async Task<bool> TryEnterRoomLockAsync()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            return false;
+
+        try
+        {
+            await _roomLock.WaitAsync();
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            ReleaseRoomLockSafely();
+            return false;
+        }
+
+        return true;
+    }
+
+    private void ReleaseRoomLockSafely()
+    {
+        try
+        {
+            _roomLock.Release();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
     }
 
     private void SaveSettings() => AppSettingsStore.Save(_settings);
 
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
         _uiTimer.Stop();
         _audioEngine.Dispose();
-        await CleanupRoomAsync();
-        await _voiceClient.DisposeAsync();
+
+        bool lockAcquired = false;
+        try
+        {
+            await _roomLock.WaitAsync();
+            lockAcquired = true;
+            await CleanupRoomAsync();
+            await _voiceClient.DisposeAsync();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        finally
+        {
+            if (lockAcquired)
+                ReleaseRoomLockSafely();
+            _roomLock.Dispose();
+        }
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;

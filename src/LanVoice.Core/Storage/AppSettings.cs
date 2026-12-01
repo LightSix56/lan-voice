@@ -42,10 +42,19 @@ public static class AppSettingsStore
     public static void Save(AppSettings settings, string? path = null)
     {
         string target = path ?? DefaultPath;
-        string? dir = Path.GetDirectoryName(target);
-        if (!string.IsNullOrEmpty(dir))
-            Directory.CreateDirectory(dir);
+        try
+        {
+            string? dir = Path.GetDirectoryName(target);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
 
-        File.WriteAllText(target, JsonSerializer.Serialize(settings, JsonOptions));
+            File.WriteAllText(target, JsonSerializer.Serialize(settings, JsonOptions));
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
     }
 }
