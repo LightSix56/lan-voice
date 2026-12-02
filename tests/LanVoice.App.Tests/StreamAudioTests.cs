@@ -122,4 +122,28 @@ public class StreamAudioTests
         _output.WriteLine($"noise reduction: {reductionDb:0.0} dB");
         Assert.True(reductionDb > 6, $"noise reduced by only {reductionDb:0.0} dB");
     }
+
+    [Fact]
+    public void Capture_Applies15FrameHangoverAfterNonSilentAudio()
+    {
+        var silence = new float[StreamAudioEncoder.FrameFloats];
+        var loud = new float[StreamAudioEncoder.FrameFloats];
+        loud[0] = 0.25f;
+
+        int hangover = 0;
+
+        // Leading silence before any audio should be skipped.
+        Assert.False(StreamAudioCapture.ShouldSendFrame(silence, ref hangover));
+
+        // Non-silent frame sends and arms 15-frame (300 ms) hangover.
+        Assert.True(StreamAudioCapture.ShouldSendFrame(loud, ref hangover));
+        Assert.Equal(StreamAudioCapture.SilenceHangoverFrames, hangover);
+        Assert.Equal(15, StreamAudioCapture.SilenceHangoverFrames);
+
+        // Next 15 silent frames keep flowing continuously, then frame 16 stops.
+        for (int i = 0; i < 15; i++)
+            Assert.True(StreamAudioCapture.ShouldSendFrame(silence, ref hangover));
+
+        Assert.False(StreamAudioCapture.ShouldSendFrame(silence, ref hangover));
+    }
 }

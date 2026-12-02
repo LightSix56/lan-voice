@@ -193,6 +193,39 @@ public class H264CodecTests
         }, TimeSpan.FromSeconds(25));
     }
 
+    [Fact]
+    public void Nv12ToBgra_UsesBt709ForHd_AndBt601ForSd()
+    {
+        // BT.709 limited-range pure green (R=0, G=255, B=0): Y=173, U=42, V=26
+        // With BT.709: R == 0..2, G >= 253, B <= 3. With BT.601: R jumps to ~20!
+        static (byte B, byte G, byte R) ConvertSinglePixelAtHeight(int height, byte yVal, byte uVal, byte vVal)
+        {
+            const int width = 2;
+            byte[] nv12 = new byte[width * height * 3 / 2];
+            Array.Fill(nv12, yVal, 0, width * height);
+            for (int i = width * height; i < nv12.Length; i += 2)
+            {
+                nv12[i] = uVal;
+                nv12[i + 1] = vVal;
+            }
+            byte[] bgra = new byte[width * height * 4];
+            H264VideoDecoder.Nv12ToBgra(nv12, width, height, width, height, bgra);
+            return (bgra[0], bgra[1], bgra[2]);
+        }
+
+        var hd = ConvertSinglePixelAtHeight(720, yVal: 173, uVal: 42, vVal: 26);
+        Assert.InRange(hd.R, 0, 2);
+        Assert.InRange(hd.G, 253, 255);
+        Assert.InRange(hd.B, 0, 3);
+
+        // BT.601 limited-range pure red (R=255, G=0, B=0): Y=81, U=90, V=240
+        // With BT.601 (height < 720): R >= 250, G <= 3, B <= 3.
+        var sd = ConvertSinglePixelAtHeight(480, yVal: 81, uVal: 90, vVal: 240);
+        Assert.InRange(sd.R, 250, 255);
+        Assert.InRange(sd.G, 0, 3);
+        Assert.InRange(sd.B, 0, 3);
+    }
+
     private sealed class FakeShareSession : LanVoice.Core.Session.IScreenShareSession
     {
         private readonly TaskCompletionSource _done = new();

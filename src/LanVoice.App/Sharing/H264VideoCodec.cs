@@ -1171,10 +1171,23 @@ public sealed class H264VideoDecoder : IDisposable
         }
     }
 
+    internal static unsafe void Nv12ToBgra(byte[] nv12, int pitch, int codedHeight, int width, int height, byte[] bgra)
+    {
+        fixed (byte* p = nv12)
+            Nv12ToBgra(p, pitch, codedHeight, 0, 0, width, height, bgra);
+    }
+
     private static unsafe void Nv12ToBgra(byte* nv12, int pitch, int codedHeight, int offsetX, int offsetY, int width, int height, byte[] bgra)
     {
         byte* yPlane = nv12;
         byte* uvPlane = nv12 + pitch * codedHeight;
+
+        // Use BT.709 limited-range coefficients for HD (>= 720p), BT.601 for SD.
+        bool bt709 = height >= 720;
+        int crToR = bt709 ? 459 : 409;
+        int cbToG = bt709 ? 55 : 100;
+        int crToG = bt709 ? 136 : 208;
+        int cbToB = bt709 ? 541 : 516;
 
         fixed (byte* dstBase = bgra)
         {
@@ -1193,9 +1206,9 @@ public sealed class H264VideoDecoder : IDisposable
                     int e = uvRow[uvIdx + 1] - 128;
 
                     int y298 = 298 * c;
-                    int r = (y298 + 409 * e + 128) >> 8;
-                    int g = (y298 - 100 * d - 208 * e + 128) >> 8;
-                    int b = (y298 + 516 * d + 128) >> 8;
+                    int r = (y298 + crToR * e + 128) >> 8;
+                    int g = (y298 - cbToG * d - crToG * e + 128) >> 8;
+                    int b = (y298 + cbToB * d + 128) >> 8;
 
                     dst[0] = (byte)(b < 0 ? 0 : (b > 255 ? 255 : b));
                     dst[1] = (byte)(g < 0 ? 0 : (g > 255 ? 255 : g));

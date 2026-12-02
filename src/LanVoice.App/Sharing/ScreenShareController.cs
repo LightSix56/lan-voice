@@ -55,24 +55,17 @@ public sealed class ScreenShareController : IAsyncDisposable
 
     private bool RunDxgiMonitorLoop(MonitorItem monitor)
     {
+        const int maxRecoverAttempts = 5;
+        const int recoverDelayMs = 200;
+
         DxgiScreenCapturer? dxgi = null;
         H264VideoEncoder? encoder = null;
+
         try
         {
-            dxgi = new DxgiScreenCapturer(monitor);
-            var (outW, outH) = ComputeTargetSize(dxgi.Width, dxgi.Height, _preset.MaxHeight);
-            encoder = new H264VideoEncoder(outW, outH, _preset.Fps, _preset.BitrateBps, dxgi.Device);
-        }
-        catch
-        {
-            encoder?.Dispose();
-            dxgi?.Dispose();
-            return false; // Fall back to GDI / software source
-        }
+            if (!TryOpenDxgiSession(monitor, out dxgi, out encoder))
+                return false; // Fall back to GDI / software source
 
-        using (dxgi)
-        using (encoder)
-        {
             var interval = TimeSpan.FromMilliseconds(1000.0 / Math.Max(1, _preset.Fps));
             var sw = new Stopwatch();
             int keyframeInterval = Math.Max(15, _preset.Fps * 2);
@@ -83,14 +76,41 @@ public sealed class ScreenShareController : IAsyncDisposable
             {
                 sw.Restart();
 
+                if (dxgi == null || encoder == null)
+                    return _stop || !_session.IsActive;
+
                 if (dxgi.TryCapture(out bool accessLost))
                 {
                     dirty = true;
                 }
                 else if (accessLost)
                 {
-                    // Desktop switched (UAC / resolution / fullscreen game): fall back to GDI loop for resilience.
-                    return false;
+                    // Always dispose encoder (IMFDXGIDeviceManager + D3D11VideoConverter) before dxgi.Device.
+                    encoder.Dispose();
+                    encoder = null;
+                    dxgi.Dispose();
+                    dxgi = null;
+
+                    bool recovered = false;
+                    for (int attempt = 0; attempt < maxRecoverAttempts && !_stop && _session.IsActive; attempt++)
+                    {
+                        Thread.Sleep(recoverDelayMs);
+                        if (_stop || !_session.IsActive)
+                            break;
+
+                        if (TryOpenDxgiSession(monitor, out dxgi, out encoder))
+                        {
+                            framesSinceKey = keyframeInterval;
+                            dirty = false;
+                            recovered = true;
+                            break;
+                        }
+                    }
+
+                    if (!recovered)
+                        return _stop || !_session.IsActive;
+
+                    continue;
                 }
 
                 if (dirty && dxgi.Texture != null && _session.IsReadyForVideo)
@@ -111,6 +131,32 @@ public sealed class ScreenShareController : IAsyncDisposable
             }
 
             return true;
+        }
+        finally
+        {
+            encoder?.Dispose();
+            dxgi?.Dispose();
+        }
+    }
+
+    private bool TryOpenDxgiSession(MonitorItem monitor, out DxgiScreenCapturer? dxgi, out H264VideoEncoder? encoder)
+    {
+        dxgi = null;
+        encoder = null;
+        try
+        {
+            dxgi = new DxgiScreenCapturer(monitor);
+            var (outW, outH) = ComputeTargetSize(dxgi.Width, dxgi.Height, _preset.MaxHeight);
+            encoder = new H264VideoEncoder(outW, outH, _preset.Fps, _preset.BitrateBps, dxgi.Device);
+            return true;
+        }
+        catch
+        {
+            encoder?.Dispose();
+            encoder = null;
+            dxgi?.Dispose();
+            dxgi = null;
+            return false;
         }
     }
 

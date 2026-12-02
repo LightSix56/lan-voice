@@ -13,12 +13,15 @@ namespace LanVoice.App.Audio;
 /// </summary>
 public sealed class StreamAudioCapture : IAsyncDisposable
 {
+    internal const int SilenceHangoverFrames = 15; // 15 * 20 ms = 300 ms
+
     private readonly WasapiRecorder _recorder;
     private readonly StreamAudioEncoder _encoder = new();
     private readonly Action<byte[]> _onPacket;
     private readonly float[] _frame = new float[StreamAudioEncoder.FrameFloats];
     private readonly object _sync = new();
     private int _framePos;
+    private int _hangoverRemaining;
     private bool _disposed;
 
     private StreamAudioCapture(WasapiRecorder recorder, Action<byte[]> onPacket)
@@ -74,7 +77,7 @@ public sealed class StreamAudioCapture : IAsyncDisposable
                 {
                     _framePos = 0;
                     FramesCaptured++;
-                    if (!IsSilent(_frame))
+                    if (ShouldSendFrame(_frame, ref _hangoverRemaining))
                     {
                         FramesSent++;
                         _onPacket(_encoder.Encode(_frame));
@@ -82,6 +85,23 @@ public sealed class StreamAudioCapture : IAsyncDisposable
                 }
             }
         }
+    }
+
+    internal static bool ShouldSendFrame(ReadOnlySpan<float> frame, ref int hangoverRemaining)
+    {
+        if (!IsSilent(frame))
+        {
+            hangoverRemaining = SilenceHangoverFrames;
+            return true;
+        }
+
+        if (hangoverRemaining > 0)
+        {
+            hangoverRemaining--;
+            return true;
+        }
+
+        return false;
     }
 
     private static bool IsSilent(ReadOnlySpan<float> frame)
