@@ -342,3 +342,24 @@ public sealed class ChatV3SessionTests : IAsyncLifetime
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => w2);
     }
 }
+
+public class RoomIdentityTests
+{
+    [Fact]
+    public async Task RoomId_IsSharedByAllClientsOfOneServer_AndDiffersBetweenServers()
+    {
+        await using var s1 = new RoomServer(IPAddress.Loopback, port: 0);
+        await s1.StartAsync();
+        await using var host = new VoiceClient();
+        await host.ConnectLocalAsync(s1, "Хост");
+        await using var guest = new VoiceClient();
+        await guest.ConnectRemoteAsync(IPAddress.Loopback, IPAddress.Loopback, s1.BoundPort, "Гость");
+
+        Assert.Equal(s1.RoomId, host.RoomId);
+        Assert.Equal(s1.RoomId, guest.RoomId);
+        Assert.Equal(32, s1.RoomId.Length);
+
+        await using var s2 = new RoomServer(IPAddress.Loopback, port: 0);
+        Assert.NotEqual(s1.RoomId, s2.RoomId);
+    }
+}

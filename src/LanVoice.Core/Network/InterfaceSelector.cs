@@ -113,6 +113,47 @@ public static class InterfaceSelector
         return new InterfaceSelectionResult(ordered, recommended, ordered.Any(o => o.IsRadmin));
     }
 
+    /// <summary>True if <paramref name="remote"/> is on the same IPv4 subnet as the local address (by the adapter's mask).</summary>
+    public static bool IsSameSubnet(IPAddress local, IPAddress remote)
+    {
+        if (local.AddressFamily != AddressFamily.InterNetwork || remote.AddressFamily != AddressFamily.InterNetwork)
+            return false;
+
+        foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            foreach (var ua in nic.GetIPProperties().UnicastAddresses)
+            {
+                if (!ua.Address.Equals(local) || ua.IPv4Mask == null)
+                    continue;
+                byte[] l = local.GetAddressBytes(), r = remote.GetAddressBytes(), m = ua.IPv4Mask.GetAddressBytes();
+                for (int i = 0; i < 4; i++)
+                {
+                    if ((l[i] & m[i]) != (r[i] & m[i]))
+                        return false;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Picks our address for talking to <paramref name="remote"/>: the same address (room on this PC),
+    /// then an adapter on the same subnet, then any adapter whose first octet matches (e.g. 26.x Radmin).
+    /// Tunnel adapters lose ties, so a VPN tunnel never wins over the real network.
+    /// </summary>
+    public static NetworkEndpointOption? PickFor(IPAddress remote, IEnumerable<NetworkEndpointOption> options)
+    {
+        var list = options.ToList();
+        if (IPAddress.IsLoopback(remote))
+            return list.FirstOrDefault(o => IPAddress.IsLoopback(o.Address));
+
+        return list.FirstOrDefault(o => o.Address.Equals(remote))
+               ?? list.Where(o => IsSameSubnet(o.Address, remote)).OrderBy(o => o.IsTunnelWarning).FirstOrDefault()
+               ?? list.Where(o => !IPAddress.IsLoopback(o.Address) && o.Address.GetAddressBytes()[0] == remote.GetAddressBytes()[0])
+                      .OrderBy(o => o.IsTunnelWarning).FirstOrDefault();
+    }
+
     private static bool IsKnownTunnel(string name, string description)
     {
         foreach (var kw in TunnelKeywords)

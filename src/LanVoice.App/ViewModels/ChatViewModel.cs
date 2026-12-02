@@ -104,9 +104,10 @@ public sealed class ChatMessageItem : ObservableObject
     private string _transferText = "";
     private bool _isHighlighted;
 
-    public ChatMessageItem(ChatViewModel owner, ChatMessageInfo info, bool isOwn, bool showHeader, bool isMention, string? replyAuthor, string? replyText)
+    public ChatMessageItem(ChatViewModel owner, ChatMessageInfo info, bool isOwn, bool showHeader, bool isMention, string? replyAuthor, string? replyText, int epoch = 0)
     {
         _owner = owner;
+        Epoch = epoch;
         _info = info;
         IsOwn = isOwn;
         ShowHeader = showHeader;
@@ -133,6 +134,9 @@ public sealed class ChatMessageItem : ObservableObject
 
     public ChatMessageInfo Info => _info;
     public long MessageId => _info.MessageId;
+
+    /// <summary>Room generation the message belongs to (ids restart when the host restarts the room).</summary>
+    public int Epoch { get; }
     public ushort FromPeerId => _info.FromPeerId;
     public bool IsOwn { get; }
     public bool ShowHeader { get; }
@@ -344,6 +348,9 @@ public sealed class ChatViewModel : ObservableObject
     private ChatMessageItem? _replyTarget;
     private ChatMessageItem? _editTarget;
     private IReadOnlyList<string> _mentionNames = [];
+    private readonly HashSet<long> _seenIds = [];
+    private string? _roomId;
+    private int _epoch;
 
     public ChatViewModel(
         VoiceClient client,
@@ -481,7 +488,7 @@ public sealed class ChatViewModel : ObservableObject
     /// <summary>Must be called on the UI thread.</summary>
     public void OnMessage(ChatMessageInfo info)
     {
-        if (Messages.Any(m => m.MessageId == info.MessageId))
+        if (!_seenIds.Add(info.MessageId))
             return;
 
         var prev = Messages.Count > 0 ? Messages[^1].Info : null;
@@ -495,12 +502,12 @@ public sealed class ChatViewModel : ObservableObject
         string? replyAuthor = null, replyText = null;
         if (info.ReplyToId is long replyId)
         {
-            var original = Messages.FirstOrDefault(m => m.MessageId == replyId);
+            var original = Find(replyId);
             replyAuthor = original?.Nickname ?? "…";
             replyText = original != null ? Preview(original.Info) : "сообщение недоступно";
         }
 
-        var item = new ChatMessageItem(this, info, isOwn, showHeader, isMention, replyAuthor, replyText);
+        var item = new ChatMessageItem(this, info, isOwn, showHeader, isMention, replyAuthor, replyText, _epoch);
         Messages.Add(item);
         while (Messages.Count > MaxMessagesInView)
             Messages.RemoveAt(0);
@@ -531,7 +538,7 @@ public sealed class ChatViewModel : ObservableObject
     /// <summary>Edit, reaction or deletion. Must be called on the UI thread.</summary>
     public void OnMessageUpdated(ChatMessageInfo info)
     {
-        var item = Messages.FirstOrDefault(m => m.MessageId == info.MessageId);
+        var item = Find(info.MessageId);
         if (item == null)
             return;
 
@@ -572,8 +579,34 @@ public sealed class ChatViewModel : ObservableObject
             _typingTimer.Stop();
     }
 
+    private ChatMessageItem? Find(long messageId) =>
+        Messages.FirstOrDefault(m => m.Epoch == _epoch && m.MessageId == messageId);
+
+    /// <summary>
+    /// Called after every successful connect. Same room (network drop): keep everything.
+    /// Different room (host restarted it): keep old messages on screen but start a new id space.
+    /// Returns true if the room changed.
+    /// </summary>
+    public bool EnterRoom(string roomId)
+    {
+        if (_roomId == null || _roomId == roomId)
+        {
+            _roomId = roomId;
+            return false;
+        }
+
+        _roomId = roomId;
+        _epoch++;
+        _seenIds.Clear();
+        CancelReplyOrEdit();
+        _quietUntilUtc = DateTime.UtcNow.AddSeconds(2);
+        return true;
+    }
+
     public void ResetForNewRoom()
     {
+        _roomId = null;
+        _seenIds.Clear();
         _roomCts.Cancel();
         _roomCts.Dispose();
         _roomCts = new CancellationTokenSource();
@@ -713,7 +746,7 @@ public sealed class ChatViewModel : ObservableObject
 
     public void JumpTo(long? messageId)
     {
-        var target = messageId is long id ? Messages.FirstOrDefault(m => m.MessageId == id) : null;
+        var target = messageId is long id ? Find(id) : null;
         if (target == null)
         {
             _setStatus("Исходное сообщение уже не в истории.");

@@ -18,11 +18,18 @@ public sealed class AppSettings
     public bool SoundsEnabled { get; set; } = true;
     public bool PushToTalk { get; set; }
     public int PushToTalkKey { get; set; } = 0x56; // V
+    /// <summary>Per-participant volume in percent, keyed by lower-case nickname (like Discord's per-user volume).</summary>
+    public Dictionary<string, double> PeerVolumes { get; set; } = new();
 }
 
 public static class AppSettingsStore
 {
-    private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        // Keep Cyrillic nicknames readable in settings.json instead of escape sequences.
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
 
     /// <summary>%APPDATA%\LanVoice\settings.json, or the LANVOICE_SETTINGS_PATH override (tests, portable setups).</summary>
     public static string DefaultPath =>
@@ -39,7 +46,7 @@ public static class AppSettingsStore
                 return new AppSettings();
 
             string json = File.ReadAllText(target);
-            return JsonSerializer.Deserialize<AppSettings>(json) ?? new AppSettings();
+            return JsonSerializer.Deserialize<AppSettings>(json, JsonOptions) ?? new AppSettings();
         }
         catch
         {

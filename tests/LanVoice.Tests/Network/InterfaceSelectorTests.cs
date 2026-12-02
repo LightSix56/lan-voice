@@ -55,3 +55,22 @@ public class InterfaceSelectorTests
         Assert.Equal(IPAddress.Loopback, result.Recommended.Address);
     }
 }
+
+public class InterfacePickTests
+{
+    [Fact]
+    public void PickFor_PrefersExactThenRealNetworkOverTunnel()
+    {
+        var wifi = new LanVoice.Core.Network.NetworkEndpointOption("wifi", "Wi-Fi", System.Net.IPAddress.Parse("10.212.181.10"), false, false);
+        var tun = new LanVoice.Core.Network.NetworkEndpointOption("tun", "xray-tun", System.Net.IPAddress.Parse("10.0.0.1"), false, true);
+        var loop = new LanVoice.Core.Network.NetworkEndpointOption("lo", "Loopback", System.Net.IPAddress.Loopback, false, false);
+        var radmin = new LanVoice.Core.Network.NetworkEndpointOption("radmin", "Radmin", System.Net.IPAddress.Parse("26.5.6.7"), true, false);
+        var all = new[] { tun, wifi, loop, radmin };
+
+        Assert.Same(tun, LanVoice.Core.Network.InterfaceSelector.PickFor(System.Net.IPAddress.Parse("10.0.0.1"), all));
+        Assert.Same(loop, LanVoice.Core.Network.InterfaceSelector.PickFor(System.Net.IPAddress.Loopback, all));
+        Assert.Same(radmin, LanVoice.Core.Network.InterfaceSelector.PickFor(System.Net.IPAddress.Parse("26.100.1.2"), all));
+        Assert.Same(wifi, LanVoice.Core.Network.InterfaceSelector.PickFor(System.Net.IPAddress.Parse("10.99.1.1"), all));
+        Assert.Null(LanVoice.Core.Network.InterfaceSelector.PickFor(System.Net.IPAddress.Parse("8.8.8.8"), all));
+    }
+}

@@ -184,6 +184,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private PushToTalkHook? _pttHook;
     private bool _isCapturingPttKey;
 
+    private RoomListener? _roomListener;
+    private RoomBeacon? _roomBeacon;
+    private (IPAddress Bind, IPAddress Host, int Port)? _lastJoin;
+    private CancellationTokenSource? _reconnectCts;
+    private bool _isReconnecting;
+
     public MainViewModel(Dispatcher dispatcher)
     {
         _dispatcher = dispatcher;
@@ -235,6 +241,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         if (_settings.PushToTalk)
             EnablePushToTalk(true);
 
+        StartRoomDiscovery();
+
         _uiTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
         _uiTimer.Tick += (_, _) =>
         {
@@ -257,6 +265,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public ObservableCollection<ParticipantViewItem> Participants { get; } = [];
     public ObservableCollection<ParticipantViewItem> LiveStreams { get; } = [];
     public ObservableCollection<CaptureTarget> CaptureTargets { get; } = [];
+    public ObservableCollection<RoomAnnouncement> DiscoveredRooms { get; } = [];
+    public bool HasDiscoveredRooms => DiscoveredRooms.Count > 0;
     public IReadOnlyList<SharePreset> SharePresets => ScreenCatalog.Presets;
     public ChatViewModel Chat { get; }
     public StickerLibrary Stickers { get; }
@@ -364,6 +374,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     }
 
     public bool IsNotBusy => !_isBusy;
+
+    public bool IsReconnecting
+    {
+        get => _isReconnecting;
+        private set { _isReconnecting = value; OnPropertyChanged(); }
+    }
 
     public string RoomBadgeText
     {
@@ -747,6 +763,154 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         _hubs.Clear();
     }
 
+    // ---------------- Room discovery ----------------
+
+    private void StartRoomDiscovery()
+    {
+        try
+        {
+            _roomListener = new RoomListener();
+            _roomListener.RoomsChanged += () => _dispatcher.BeginInvoke(RefreshDiscoveredRooms);
+            _roomListener.Start();
+        }
+        catch (Exception)
+        {
+            // Port busy or no network: the room list just stays empty, joining by IP still works.
+            _roomListener = null;
+        }
+    }
+
+    private void RefreshDiscoveredRooms()
+    {
+        if (_roomListener == null)
+            return;
+
+        var rooms = _roomListener.Rooms
+            .Where(r => !(_roomServer != null && r.Port == _roomServer.BoundPort && r.Address.Equals(_roomServer.BindAddress)))
+            .ToList();
+        DiscoveredRooms.Clear();
+        foreach (var r in rooms)
+            DiscoveredRooms.Add(r);
+        OnPropertyChanged(nameof(HasDiscoveredRooms));
+    }
+
+    public async Task JoinDiscoveredRoomAsync(RoomAnnouncement room)
+    {
+        if (!room.IsCompatible)
+        {
+            StatusMessage = $"У хоста {room.HostNickname} другая версия LanVoice — обновитесь оба до одной версии.";
+            return;
+        }
+
+        // Use our address on the same network as the room (e.g. our Radmin IP for a 26.x room).
+        if (InterfaceSelector.PickFor(room.Address, Interfaces) is { } local)
+            SelectedInterface = local;
+
+        IsJoinTab = true;
+        HostAddressInput = room.Endpoint;
+        await JoinRoomAsync();
+    }
+
+    private void StartBeacon()
+    {
+        StopBeacon();
+        if (_roomServer == null)
+            return;
+        try
+        {
+            var bind = _roomServer.BindAddress;
+            _roomBeacon = new RoomBeacon(bind, RoomBeacon.DefaultTargets(bind), _roomServer.BoundPort,
+                () => (RoomServer.NormalizeNickname(_nickname, "Хост"), _voiceClient.GetParticipants().Count));
+            _roomBeacon.Start();
+        }
+        catch
+        {
+            _roomBeacon = null; // discovery is a convenience; joining by IP still works
+        }
+    }
+
+    private void StopBeacon()
+    {
+        var beacon = _roomBeacon;
+        _roomBeacon = null;
+        if (beacon != null)
+            _ = beacon.DisposeAsync().AsTask();
+    }
+
+    // ---------------- Reconnect ----------------
+
+    public void CancelReconnect()
+    {
+        _reconnectCts?.Cancel();
+        _reconnectCts = null;
+        if (IsReconnecting)
+        {
+            IsReconnecting = false;
+            StatusMessage = "Переподключение отменено.";
+        }
+    }
+
+    private async Task ReconnectLoopAsync((IPAddress Bind, IPAddress Host, int Port) target, string reason)
+    {
+        _reconnectCts?.Cancel();
+        var cts = new CancellationTokenSource();
+        _reconnectCts = cts;
+        IsReconnecting = true;
+        const int attempts = 20;
+
+        try
+        {
+            for (int attempt = 1; attempt <= attempts; attempt++)
+            {
+                StatusMessage = $"{reason} Переподключение… (попытка {attempt} из {attempts})";
+                await Task.Delay(attempt == 1 ? 1000 : 3000, cts.Token);
+                if (IsInRoom)
+                    return;
+
+                if (!await TryEnterRoomLockAsync())
+                    return;
+                try
+                {
+                    if (IsInRoom || cts.IsCancellationRequested)
+                        return;
+                    PrepareParticipantTracking();
+                    Chat.IsHost = false;
+                    await _voiceClient.ConnectRemoteAsync(target.Bind, target.Host, target.Port, Nickname);
+                    bool restarted = Chat.EnterRoom(_voiceClient.RoomId);
+                    _connectedTargetDisplay = $"{target.Host}:{target.Port}";
+                    RoomBadgeText = $"Подключено к {_connectedTargetDisplay} (пинг: 0 мс)";
+                    IsInRoom = true;
+                    StatusMessage = restarted
+                        ? "Связь восстановлена. Хост перезапустил комнату: старые файлы из чата больше недоступны."
+                        : "Связь восстановлена.";
+                    PlaySound(SoundEffect.RoomJoined);
+                    return;
+                }
+                catch (Exception) when (!cts.IsCancellationRequested)
+                {
+                    // host still unreachable: try again
+                }
+                finally
+                {
+                    ReleaseRoomLockSafely();
+                }
+            }
+
+            StatusMessage = "Не удалось переподключиться к хосту. Попробуйте войти заново.";
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            if (ReferenceEquals(_reconnectCts, cts))
+            {
+                _reconnectCts = null;
+                IsReconnecting = false;
+            }
+        }
+    }
+
     // ---------------- Devices / interfaces ----------------
 
     public void RefreshInterfaces()
@@ -784,6 +948,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public async Task CreateRoomAsync()
     {
         if (IsInRoom || IsBusy) return;
+        CancelReconnect();
         if (!await TryEnterRoomLockAsync()) return;
         try
         {
@@ -811,14 +976,17 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 await _roomServer.StartAsync();
                 Chat.IsHost = true;
                 await _voiceClient.ConnectLocalAsync(_roomServer, Nickname);
+                Chat.EnterRoom(_voiceClient.RoomId);
 
                 string addr = $"{SelectedInterface.Address}:{_roomServer.BoundPort}";
                 _connectedTargetDisplay = "";
                 CopyAddressText = addr;
                 RoomBadgeText = $"Комната создана: {addr}";
                 IsInRoom = true;
-                StatusMessage = "Комната активна. Отправьте IP другу.";
+                StatusMessage = "Комната активна. Друзья увидят её в списке «Комнаты в сети» или по IP.";
                 PlaySound(SoundEffect.RoomJoined);
+                StartBeacon();
+                RefreshDiscoveredRooms();
             }
             catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
             {
@@ -844,6 +1012,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public async Task JoinRoomAsync()
     {
         if (IsInRoom || IsBusy) return;
+        CancelReconnect();
         if (!await TryEnterRoomLockAsync()) return;
         try
         {
@@ -867,6 +1036,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 Chat.IsHost = false;
                 PrepareParticipantTracking();
                 await _voiceClient.ConnectRemoteAsync(SelectedInterface.Address, hostIp!, port, Nickname);
+                Chat.EnterRoom(_voiceClient.RoomId);
+                _lastJoin = (SelectedInterface.Address, hostIp!, port);
                 _connectedTargetDisplay = $"{hostIp}:{port}";
                 CopyAddressText = "";
                 RoomBadgeText = $"Подключено к {_connectedTargetDisplay} (пинг: 0 мс)";
@@ -897,6 +1068,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         {
             if (IsBusy) return;
             IsBusy = true;
+            CancelReconnect();
+            _lastJoin = null;
             try
             {
                 bool wasInRoom = IsInRoom;
@@ -956,6 +1129,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private async Task HandleUnexpectedDisconnectAsync(string reason)
     {
         if (!await TryEnterRoomLockAsync()) return;
+        bool wasClient = _roomServer == null && _lastJoin != null;
         try
         {
             await CleanupRoomAsync();
@@ -966,10 +1140,15 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         {
             ReleaseRoomLockSafely();
         }
+
+        // Like Discord: a dropped connection is retried automatically (Radmin VPN hiccups, host Wi-Fi blips).
+        if (wasClient && _lastJoin is { } target && Volatile.Read(ref _disposed) == 0)
+            await ReconnectLoopAsync(target, reason);
     }
 
     private async Task CleanupRoomAsync()
     {
+        StopBeacon();
         await StopShareAsync();
         if (_dispatcher.CheckAccess())
             CloseAllViewers();
@@ -1040,10 +1219,21 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             }
             else
             {
-                Participants.Add(new ParticipantViewItem(
-                    snap,
-                    snap.PeerId == _voiceClient.LocalPeerId,
-                    (id, vol) => _voiceClient.SetPeerVolume(id, vol)));
+                string key = snap.Nickname.ToLowerInvariant();
+                bool isLocal = snap.PeerId == _voiceClient.LocalPeerId;
+                var item = new ParticipantViewItem(snap, isLocal, (id, vol) =>
+                {
+                    _voiceClient.SetPeerVolume(id, vol);
+                    if (Math.Abs(vol - 1f) < 0.005f)
+                        _settings.PeerVolumes.Remove(key);
+                    else
+                        _settings.PeerVolumes[key] = Math.Round(vol * 100, 1);
+                    SaveSettings();
+                });
+                Participants.Add(item);
+                // Remembered per-person volume (Discord keeps it between sessions too).
+                if (!isLocal && _settings.PeerVolumes.TryGetValue(key, out double saved))
+                    item.VolumePercent = (float)saved;
             }
         }
 
@@ -1206,6 +1396,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
         if (_dispatcher.CheckAccess())
             StopTimersAndFlushSettings();
+        _reconnectCts?.Cancel();
+        StopBeacon();
+        if (_roomListener != null)
+            await _roomListener.DisposeAsync();
         await StopShareAsync();
         _audioEngine.Dispose();
 

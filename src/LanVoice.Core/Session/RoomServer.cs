@@ -63,6 +63,9 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
     }
 
     public IPAddress BindAddress => _bindAddress;
+
+    /// <summary>Unique per server instance: lets clients tell a restarted room from a short network drop.</summary>
+    public string RoomId { get; } = Guid.NewGuid().ToString("N");
     public int BoundPort { get; private set; }
 
     public Task StartAsync(CancellationToken ct = default)
@@ -113,7 +116,7 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
         var list = _peers.Values.Select(p => p.ToPeerInfo()).ToList();
         foreach (var chat in SnapshotChatHistory())
             onControlMessage(ControlMessage.CreateChatMessage(chat));
-        return new LocalJoinResult(1, sessionToken, list);
+        return new LocalJoinResult(1, sessionToken, list, RoomId);
     }
 
     public void SendLocalControl(ControlMessage message)
@@ -251,7 +254,7 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
                 writeTimeout.CancelAfter(TimeSpan.FromSeconds(10));
                 await ControlFraming.WriteAsync(
                     stream,
-                    ControlMessage.CreateJoinAccepted(peer.PeerId, peer.SessionToken, allPeers),
+                    ControlMessage.CreateJoinAccepted(peer.PeerId, peer.SessionToken, allPeers, RoomId),
                     writeTimeout.Token).ConfigureAwait(false);
 
                 // Chat history; a message posted concurrently may arrive twice — clients dedupe by MessageId.

@@ -151,6 +151,9 @@ public sealed partial class VoiceClient : IAsyncDisposable
     public event Action<ushort, string>? PeerTyping;
 
     public ushort LocalPeerId { get; private set; }
+
+    /// <summary>Identifier of the room (server instance) we are connected to.</summary>
+    public string RoomId { get; private set; } = "";
     public bool IsConnected => _isConnected;
     public bool IsMuted => _isMuted;
     public bool IsDeafened => _isDeafened;
@@ -184,6 +187,7 @@ public sealed partial class VoiceClient : IAsyncDisposable
         var result = server.JoinLocal(_localNickname, OnLocalControlReceived, OnVoicePacketReceived);
         LocalPeerId = result.PeerId;
         _sessionToken = result.SessionToken;
+        RoomId = result.RoomId;
         SyncPeerList(result.Peers);
         _isConnected = true;
         if (_isMuted)
@@ -248,6 +252,7 @@ public sealed partial class VoiceClient : IAsyncDisposable
             _dataPort = port;
             LocalPeerId = reply.PeerId.Value;
             _sessionToken = reply.SessionToken.Value;
+            RoomId = reply.RoomId ?? "";
             _lastPongMs = _clock.ElapsedMilliseconds;
             _lastUdpSentMs = 0;
 

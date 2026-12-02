@@ -49,6 +49,13 @@ public partial class MainWindow : Window
     private void ToggleDeafen_Click(object sender, RoutedEventArgs e) => _vm.ToggleDeafen();
     private async void ToggleShare_Click(object sender, RoutedEventArgs e) => await _vm.ToggleShareAsync();
     private void PttKey_Click(object sender, RoutedEventArgs e) => _vm.BeginPushToTalkKeyCapture();
+    private void CancelReconnect_Click(object sender, RoutedEventArgs e) => _vm.CancelReconnect();
+
+    private async void JoinDiscovered_Click(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is LanVoice.Core.Network.RoomAnnouncement room)
+            await _vm.JoinDiscoveredRoomAsync(room);
+    }
 
     // Windows and monitors come and go: refresh the list every time it is opened.
     private void CaptureTargets_DropDownOpened(object? sender, EventArgs e) => _vm.RefreshCaptureTargets();
