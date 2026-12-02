@@ -84,7 +84,7 @@ public sealed class StreamViewerWindow : Window
     {
         try
         {
-            await _client.WatchStreamAsync(_publisherId, OnFrame, _cts.Token);
+            await _client.WatchStreamAsync(_publisherId, OnFrame, null, _cts.Token);
             IsEnded = true;
             _overlay.Text = "Трансляция завершена.";
             _overlay.Visibility = Visibility.Visible;

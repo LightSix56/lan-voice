@@ -58,10 +58,10 @@ public sealed class ScreenShareController : IAsyncDisposable
                     }
                 }
 
-                if (dirty && _session.IsReadyForFrame)
+                if (dirty && _session.IsReadyForVideo)
                 {
                     byte[] jpeg = FrameEncoder.EncodeJpeg(latest, capturer.Width, capturer.Height, capturer.Stride, _preset.MaxHeight, _preset.JpegQuality);
-                    if (_session.TrySendFrame(jpeg))
+                    if (_session.TrySendVideo(jpeg))
                         dirty = false;
                 }
 

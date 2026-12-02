@@ -192,13 +192,13 @@ public class MainWindowEndToEndTests
             var guestShare = await guest.StartScreenShareAsync(CancellationToken.None);
             var guestItem = vm.Participants.Single(p => !p.IsLocal);
             await WaitUntil(() => guestItem.CanWatch, "host sees guest streaming");
-            Assert.True(guestShare.TrySendFrame(MakeJpeg(Color.FromRgb(124, 58, 237), "Экран гостя 1")));
+            Assert.True(guestShare.TrySendVideo(MakeJpeg(Color.FromRgb(124, 58, 237), "Экран гостя 1")));
 
             vm.WatchStream(guestItem);
             var viewer = Application.Current!.Windows.OfType<LanVoice.App.Views.StreamViewerWindow>().Single();
             viewer.Left = -4000;
             await Task.Delay(800);
-            await WaitUntil(() => guestShare.TrySendFrame(MakeJpeg(Color.FromRgb(16, 185, 129), "Экран гостя 2")), "second frame accepted");
+            await WaitUntil(() => guestShare.TrySendVideo(MakeJpeg(Color.FromRgb(16, 185, 129), "Экран гостя 2")), "second frame accepted");
             await Task.Delay(800);
             viewer.UpdateLayout();
             _output.WriteLine("viewer: " + SavePng(viewer, viewer.ActualWidth, viewer.ActualHeight, "viewer"));
@@ -211,7 +211,7 @@ public class MainWindowEndToEndTests
             {
                 try
                 {
-                    await guest.WatchStreamAsync(1, f => { hostFrame = f; watchCts.Cancel(); }, watchCts.Token);
+                    await guest.WatchStreamAsync(1, f => { hostFrame = f; watchCts.Cancel(); }, null, watchCts.Token);
                 }
                 catch (OperationCanceledException) { }
             }

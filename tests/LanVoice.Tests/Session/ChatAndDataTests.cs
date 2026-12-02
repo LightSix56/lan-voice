@@ -223,13 +223,13 @@ public sealed class ChatAndDataTests : IAsyncLifetime
         var remoteFrames = new ConcurrentQueue<byte[]>();
         var hostFrames = new ConcurrentQueue<byte[]>();
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        var remoteWatch = viewer.WatchStreamAsync(streamer.LocalPeerId, f => remoteFrames.Enqueue(f), cts.Token);
-        var hostWatch = _host.WatchStreamAsync(streamer.LocalPeerId, f => hostFrames.Enqueue(f), cts.Token);
+        var remoteWatch = viewer.WatchStreamAsync(streamer.LocalPeerId, f => remoteFrames.Enqueue(f), null, cts.Token);
+        var hostWatch = _host.WatchStreamAsync(streamer.LocalPeerId, f => hostFrames.Enqueue(f), null, cts.Token);
         await Task.Delay(200);
 
         for (byte i = 1; i <= 5; i++)
         {
-            await WaitUntil(() => share.TrySendFrame([i, i, i]));
+            await WaitUntil(() => share.TrySendVideo([i, i, i]));
             await Task.Delay(60);
         }
 
@@ -248,11 +248,11 @@ public sealed class ChatAndDataTests : IAsyncLifetime
         await using var share = await _host.StartScreenShareAsync(CancellationToken.None);
         await WaitUntil(() => viewer.GetParticipants().Single(p => p.PeerId == 1).IsStreaming);
 
-        Assert.True(share.TrySendFrame([42, 1]));
+        Assert.True(share.TrySendVideo([42, 1]));
 
         var frames = new ConcurrentQueue<byte[]>();
         using var cts = new CancellationTokenSource();
-        var watch = viewer.WatchStreamAsync(1, f => frames.Enqueue(f), cts.Token);
+        var watch = viewer.WatchStreamAsync(1, f => frames.Enqueue(f), null, cts.Token);
         await WaitUntil(() => frames.Any(f => f[0] == 42));
 
         cts.Cancel();
@@ -266,7 +266,7 @@ public sealed class ChatAndDataTests : IAsyncLifetime
         var share = await streamer.StartScreenShareAsync(CancellationToken.None);
         await WaitUntil(() => _host.GetParticipants().Any(p => p.PeerId == streamer.LocalPeerId && p.IsStreaming));
 
-        var watch = _host.WatchStreamAsync(streamer.LocalPeerId, _ => { }, CancellationToken.None);
+        var watch = _host.WatchStreamAsync(streamer.LocalPeerId, _ => { }, null, CancellationToken.None);
         await Task.Delay(100);
         await streamer.DisconnectAsync();
 

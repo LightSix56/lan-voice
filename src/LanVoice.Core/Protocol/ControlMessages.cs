@@ -26,6 +26,14 @@ public enum ControlMessageType
     // Screen sharing state (control channel)
     PeerStreamChanged,
 
+    // Chat v3: edits, deletions, reactions, typing indicator
+    ChatEdit,
+    ChatDelete,
+    ChatReact,
+    ChatUpdated,
+    Typing,
+    PeerTyping,
+
     // Data channel handshake (separate TCP connection to the same port)
     DataHello,
     DataAccepted,
@@ -41,9 +49,11 @@ public enum DataPurpose
     StreamSubscribe
 }
 
-public sealed record PeerInfo(ushort PeerId, string Nickname, bool IsHost, bool IsMuted, bool IsStreaming = false);
+public sealed record PeerInfo(ushort PeerId, string Nickname, bool IsHost, bool IsMuted, bool IsStreaming = false, int StreamViewers = 0);
 
-public sealed record ChatAttachment(string FileId, string FileName, long FileSize, bool IsImage);
+public sealed record ChatAttachment(string FileId, string FileName, long FileSize, bool IsImage, bool IsSticker = false);
+
+public sealed record ChatReaction(string Emoji, List<ushort> PeerIds);
 
 public sealed record ChatMessageInfo(
     long MessageId,
@@ -51,7 +61,11 @@ public sealed record ChatMessageInfo(
     string Nickname,
     string Text,
     long TimestampUnixMs,
-    ChatAttachment? Attachment = null);
+    ChatAttachment? Attachment = null,
+    long? ReplyToId = null,
+    bool IsEdited = false,
+    bool IsDeleted = false,
+    List<ChatReaction>? Reactions = null);
 
 public sealed record ControlMessage(
     ControlMessageType Type,
@@ -71,7 +85,12 @@ public sealed record ControlMessage(
     string? FileName = null,
     long? FileSize = null,
     ushort? TargetPeerId = null,
-    bool? IsStreaming = null)
+    bool? IsStreaming = null,
+    long? MessageId = null,
+    long? ReplyToId = null,
+    string? Emoji = null,
+    bool? IsSticker = null,
+    int? ViewerCount = null)
 {
     public static ControlMessage CreateJoinRequest(string nickname) =>
         new(ControlMessageType.JoinRequest, ProtocolVersion: AudioConstants.ProtocolVersion, Nickname: nickname);
@@ -103,14 +122,32 @@ public sealed record ControlMessage(
     public static ControlMessage CreateLeave() =>
         new(ControlMessageType.Leave);
 
-    public static ControlMessage CreateChatSend(string text) =>
-        new(ControlMessageType.ChatSend, Text: text);
+    public static ControlMessage CreateChatSend(string text, long? replyToId = null) =>
+        new(ControlMessageType.ChatSend, Text: text, ReplyToId: replyToId);
+
+    public static ControlMessage CreateChatEdit(long messageId, string text) =>
+        new(ControlMessageType.ChatEdit, MessageId: messageId, Text: text);
+
+    public static ControlMessage CreateChatDelete(long messageId) =>
+        new(ControlMessageType.ChatDelete, MessageId: messageId);
+
+    public static ControlMessage CreateChatReact(long messageId, string emoji) =>
+        new(ControlMessageType.ChatReact, MessageId: messageId, Emoji: emoji);
+
+    public static ControlMessage CreateChatUpdated(ChatMessageInfo chat) =>
+        new(ControlMessageType.ChatUpdated, Chat: chat);
+
+    public static ControlMessage CreateTyping() =>
+        new(ControlMessageType.Typing);
+
+    public static ControlMessage CreatePeerTyping(ushort peerId) =>
+        new(ControlMessageType.PeerTyping, PeerId: peerId);
 
     public static ControlMessage CreateChatMessage(ChatMessageInfo chat) =>
         new(ControlMessageType.ChatMessage, Chat: chat);
 
-    public static ControlMessage CreatePeerStreamChanged(ushort peerId, bool isStreaming) =>
-        new(ControlMessageType.PeerStreamChanged, PeerId: peerId, IsStreaming: isStreaming);
+    public static ControlMessage CreatePeerStreamChanged(ushort peerId, bool isStreaming, int viewerCount = 0) =>
+        new(ControlMessageType.PeerStreamChanged, PeerId: peerId, IsStreaming: isStreaming, ViewerCount: viewerCount);
 
     public static ControlMessage CreateDataHello(
         DataPurpose purpose,
@@ -120,7 +157,9 @@ public sealed record ControlMessage(
         string? fileName = null,
         long? fileSize = null,
         ushort? targetPeerId = null,
-        string? text = null) =>
+        string? text = null,
+        bool isSticker = false,
+        long? replyToId = null) =>
         new(ControlMessageType.DataHello,
             ProtocolVersion: AudioConstants.ProtocolVersion,
             Purpose: purpose,
@@ -130,7 +169,9 @@ public sealed record ControlMessage(
             FileName: fileName,
             FileSize: fileSize,
             TargetPeerId: targetPeerId,
-            Text: text);
+            Text: text,
+            IsSticker: isSticker ? true : null,
+            ReplyToId: replyToId);
 
     public static ControlMessage CreateDataAccepted(string? fileId = null, long? fileSize = null) =>
         new(ControlMessageType.DataAccepted, FileId: fileId, FileSize: fileSize);
@@ -202,6 +243,33 @@ public static class ControlFraming
             total += n;
         }
         return total;
+    }
+}
+
+public enum MediaFrameKind : byte
+{
+    Video = 1, // JPEG picture
+    Audio = 2  // Opus packet, 48 kHz stereo, 20 ms
+}
+
+/// <summary>Screen-share payloads: one kind byte followed by the encoded data.</summary>
+public static class MediaFrame
+{
+    public static byte[] Wrap(MediaFrameKind kind, ReadOnlySpan<byte> payload)
+    {
+        byte[] frame = new byte[payload.Length + 1];
+        frame[0] = (byte)kind;
+        payload.CopyTo(frame.AsSpan(1));
+        return frame;
+    }
+
+    public static bool TryGetKind(ReadOnlySpan<byte> frame, out MediaFrameKind kind)
+    {
+        kind = default;
+        if (frame.Length < 2)
+            return false;
+        kind = (MediaFrameKind)frame[0];
+        return kind is MediaFrameKind.Video or MediaFrameKind.Audio;
     }
 }
 

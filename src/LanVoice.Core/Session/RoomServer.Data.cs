@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Net.Sockets;
-using System.Threading.Channels;
 using LanVoice.Core.Protocol;
 
 namespace LanVoice.Core.Session;
@@ -9,6 +8,7 @@ public sealed partial class RoomServer
 {
     public const long MaxFileBytes = 2L * 1024 * 1024 * 1024;
     public const long MaxRoomStorageBytes = 8L * 1024 * 1024 * 1024;
+    public const long MaxStickerBytes = 4L * 1024 * 1024;
     public const int MaxDataConnectionsPerPeer = 8;
     private static readonly TimeSpan DataIdleTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan StreamWriteTimeout = TimeSpan.FromSeconds(10);
@@ -20,44 +20,51 @@ public sealed partial class RoomServer
 
     private sealed class StreamRelay
     {
-        private readonly ConcurrentDictionary<long, Channel<byte[]>> _subscribers = new();
+        private readonly ConcurrentDictionary<long, MediaQueue> _subscribers = new();
+        private readonly Action<int> _onViewersChanged;
         private long _nextSubscriberId;
-        private volatile byte[]? _lastFrame;
+        private volatile byte[]? _lastVideo;
         private volatile bool _ended;
 
+        public StreamRelay(Action<int> onViewersChanged) => _onViewersChanged = onViewersChanged;
+
         public bool IsEnded => _ended;
+        public int ViewerCount => _subscribers.Count;
 
         public void Publish(byte[] frame)
         {
-            _lastFrame = frame;
-            foreach (var ch in _subscribers.Values)
-                ch.Writer.TryWrite(frame);
+            if (!MediaFrame.TryGetKind(frame, out var kind))
+                return;
+            if (kind == MediaFrameKind.Video)
+                _lastVideo = frame;
+            foreach (var q in _subscribers.Values)
+                q.Push(frame);
         }
 
-        public (long Id, ChannelReader<byte[]> Reader) Subscribe()
+        public (long Id, MediaQueue Queue) Subscribe()
         {
-            // Capacity 1 + DropOldest: a slow viewer only ever gets the freshest frame
-            // and never delays the publisher or other viewers.
-            var ch = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(1)
-            {
-                FullMode = BoundedChannelFullMode.DropOldest,
-                SingleReader = true,
-                SingleWriter = false
-            });
-
+            var queue = new MediaQueue();
             long id = Interlocked.Increment(ref _nextSubscriberId);
-            _subscribers[id] = ch;
-            if (_lastFrame is { } last)
-                ch.Writer.TryWrite(last);
+            _subscribers[id] = queue;
+
+            // A new viewer immediately sees the current picture, even if the screen is static.
+            if (_lastVideo is { } last)
+                queue.Push(last);
             if (_ended)
-                ch.Writer.TryComplete();
-            return (id, ch.Reader);
+                queue.Complete();
+            else
+                _onViewersChanged(_subscribers.Count);
+            return (id, queue);
         }
 
         public void Unsubscribe(long id)
         {
-            if (_subscribers.TryRemove(id, out var ch))
-                ch.Writer.TryComplete();
+            if (_subscribers.TryRemove(id, out var queue))
+            {
+                queue.Complete();
+                if (!_ended)
+                    _onViewersChanged(_subscribers.Count);
+            }
         }
 
         public void End()
@@ -82,10 +89,10 @@ public sealed partial class RoomServer
 
         public bool IsActive => Volatile.Read(ref _disposed) == 0 && !_relay.IsEnded;
 
-        public void PublishFrame(byte[] jpegFrame)
+        public void PublishFrame(byte[] mediaFrame)
         {
-            if (IsActive && jpegFrame.Length > 0 && jpegFrame.Length <= BinaryFraming.MaxFrameBytes)
-                _relay.Publish(jpegFrame);
+            if (IsActive && mediaFrame.Length > 1 && mediaFrame.Length <= BinaryFraming.MaxFrameBytes)
+                _relay.Publish(mediaFrame);
         }
 
         public void Dispose()
@@ -101,13 +108,13 @@ public sealed partial class RoomServer
 
         public LocalSubscription(StreamRelay relay, Action<byte[]> onFrame, Action onEnded)
         {
-            var (id, reader) = relay.Subscribe();
+            var (id, queue) = relay.Subscribe();
             var token = _cts.Token;
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    await foreach (var frame in reader.ReadAllAsync(token).ConfigureAwait(false))
+                    await foreach (var frame in queue.ReadAllAsync(token).ConfigureAwait(false))
                     {
                         try { onFrame(frame); }
                         catch { /* Viewer errors must not kill the relay */ }
@@ -138,7 +145,9 @@ public sealed partial class RoomServer
 
     // ---------------- Local (host) bridge ----------------
 
-    public async Task<ChatAttachment> UploadLocalFileAsync(string sourcePath, string? text, IProgress<long>? progress, CancellationToken ct)
+    public async Task<ChatAttachment> UploadLocalFileAsync(
+        string sourcePath, string? text, IProgress<long>? progress, CancellationToken ct,
+        bool isSticker = false, long? replyToId = null)
     {
         if (!_peers.TryGetValue(1, out var host))
             throw new InvalidOperationException("Хост не в комнате.");
@@ -156,8 +165,8 @@ public sealed partial class RoomServer
                 await CopyExactAsync(src, dst, info.Length, progress, ct, idleTimeout: null).ConfigureAwait(false);
             }
 
-            var attachment = CommitFile(stored);
-            await PostChatAsync(host, text, attachment).ConfigureAwait(false);
+            var attachment = CommitFile(stored, isSticker);
+            await PostChatAsync(host, text, attachment, replyToId).ConfigureAwait(false);
             return attachment;
         }
         catch
@@ -263,7 +272,7 @@ public sealed partial class RoomServer
                 await CopyExactAsync(stream, dst, size, progress: null, ct, DataIdleTimeout).ConfigureAwait(false);
             }
 
-            var attachment = CommitFile(stored);
+            var attachment = CommitFile(stored, hello.IsSticker == true);
             committed = true;
 
             using (var writeTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
@@ -272,7 +281,7 @@ public sealed partial class RoomServer
                 await ControlFraming.WriteAsync(stream, ControlMessage.CreateUploadComplete(stored.FileId), writeTimeout.Token).ConfigureAwait(false);
             }
 
-            await PostChatAsync(peer, hello.Text, attachment).ConfigureAwait(false);
+            await PostChatAsync(peer, hello.Text, attachment, hello.ReplyToId).ConfigureAwait(false);
         }
         finally
         {
@@ -315,11 +324,11 @@ public sealed partial class RoomServer
             await ControlFraming.WriteAsync(stream, ControlMessage.CreateDataAccepted(), ct).ConfigureAwait(false);
             while (!ct.IsCancellationRequested && !relay.IsEnded)
             {
-                // No idle timeout: a static screen legitimately sends nothing for a long time.
+                // No idle timeout: a static, silent screen legitimately sends nothing for a long time.
                 var frame = await BinaryFraming.ReadFrameAsync(stream, ct).ConfigureAwait(false);
                 if (frame == null)
                     break;
-                relay.Publish(frame);
+                relay.Publish(frame); // unknown kinds are ignored by the relay
             }
         }
         finally
@@ -338,7 +347,7 @@ public sealed partial class RoomServer
 
         await ControlFraming.WriteAsync(stream, ControlMessage.CreateDataAccepted(), ct).ConfigureAwait(false);
 
-        var (id, reader) = relay.Subscribe();
+        var (id, queue) = relay.Subscribe();
         using var session = CancellationTokenSource.CreateLinkedTokenSource(ct);
         // The viewer never sends anything: a completed read means it closed the window/connection.
         _ = stream.ReadAsync(new byte[1], session.Token).AsTask().ContinueWith(
@@ -347,7 +356,7 @@ public sealed partial class RoomServer
 
         try
         {
-            await foreach (var frame in reader.ReadAllAsync(session.Token).ConfigureAwait(false))
+            await foreach (var frame in queue.ReadAllAsync(session.Token).ConfigureAwait(false))
             {
                 using var writeTimeout = CancellationTokenSource.CreateLinkedTokenSource(session.Token);
                 writeTimeout.CancelAfter(StreamWriteTimeout);
@@ -367,10 +376,18 @@ public sealed partial class RoomServer
         if (!_peers.TryGetValue(publisherId, out var peer))
             return null;
 
-        var relay = new StreamRelay();
+        StreamRelay? relay = null;
+        relay = new StreamRelay(viewers =>
+        {
+            peer.StreamViewers = viewers;
+            if (relay is { IsEnded: false } && _streams.TryGetValue(publisherId, out var current) && ReferenceEquals(current, relay))
+                _ = BroadcastControlAsync(ControlMessage.CreatePeerStreamChanged(publisherId, true, viewers), excludePeerId: 0);
+        });
+
         if (!_streams.TryAdd(publisherId, relay))
             return null;
 
+        peer.StreamViewers = 0;
         peer.IsStreaming = true;
         _ = BroadcastControlAsync(ControlMessage.CreatePeerStreamChanged(publisherId, true), excludePeerId: 0);
         return relay;
@@ -385,6 +402,7 @@ public sealed partial class RoomServer
         if (_peers.TryGetValue(publisherId, out var peer))
         {
             peer.IsStreaming = false;
+            peer.StreamViewers = 0;
             _ = BroadcastControlAsync(ControlMessage.CreatePeerStreamChanged(publisherId, false), excludePeerId: 0);
         }
     }
@@ -413,10 +431,13 @@ public sealed partial class RoomServer
         return new StoredFile(fileId, Path.Combine(_storageDirectory, fileId), SanitizeFileName(requestedName), size);
     }
 
-    private ChatAttachment CommitFile(StoredFile stored)
+    private ChatAttachment CommitFile(StoredFile stored, bool requestedSticker = false)
     {
         _files[stored.FileId] = stored;
-        return new ChatAttachment(stored.FileId, stored.FileName, stored.Size, IsImageFileName(stored.FileName));
+        bool isImage = IsImageFileName(stored.FileName);
+        // Only small images can be stickers; anything else silently becomes a regular attachment.
+        bool isSticker = requestedSticker && isImage && stored.Size <= MaxStickerBytes;
+        return new ChatAttachment(stored.FileId, stored.FileName, stored.Size, isImage, isSticker);
     }
 
     private void AbortFile(StoredFile stored)

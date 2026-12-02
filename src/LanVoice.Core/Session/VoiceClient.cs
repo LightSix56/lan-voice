@@ -14,7 +14,8 @@ public sealed record ParticipantSnapshot(
     bool IsMuted,
     bool IsSpeaking,
     float Volume,
-    bool IsStreaming = false);
+    bool IsStreaming = false,
+    int StreamViewers = 0);
 
 public sealed partial class VoiceClient : IAsyncDisposable
 {
@@ -28,6 +29,7 @@ public sealed partial class VoiceClient : IAsyncDisposable
         public required bool IsHost { get; init; }
         public bool IsMuted { get; set; }
         public bool IsStreaming { get; set; }
+        public int StreamViewers { get; set; }
         public float Volume { get; set; } = 1.0f;
         public long LastVoiceTickMs { get; set; } = -1;
         public JitterBuffer Jitter { get; } = new(prebufferFrames: 2, maxFrames: 8);
@@ -92,6 +94,7 @@ public sealed partial class VoiceClient : IAsyncDisposable
     private IPAddress? _dataHostAddress;
     private int _dataPort;
     private volatile bool _isLocalStreaming;
+    private volatile int _localStreamViewers;
     private readonly HashSet<long> _seenChatIds = new();
     private CancellationTokenSource? _cts;
     private Task? _tcpReadTask;
@@ -118,6 +121,10 @@ public sealed partial class VoiceClient : IAsyncDisposable
     public event Action<int>? RttUpdated;
     public event Action<string>? Disconnected;
     public event Action<ChatMessageInfo>? ChatMessageReceived;
+    /// <summary>A message was edited, reacted to or deleted (IsDeleted = true).</summary>
+    public event Action<ChatMessageInfo>? ChatMessageUpdated;
+    /// <summary>Someone else is typing (peer id, nickname).</summary>
+    public event Action<ushort, string>? PeerTyping;
 
     public ushort LocalPeerId { get; private set; }
     public bool IsConnected => _isConnected;
@@ -289,7 +296,8 @@ public sealed partial class VoiceClient : IAsyncDisposable
                 _isMuted,
                 _isLocalSpeaking && !_isMuted,
                 1.0f,
-                _isLocalStreaming));
+                _isLocalStreaming,
+                _isLocalStreaming ? _localStreamViewers : 0));
         }
 
         foreach (var peer in _remotePeers.Values.OrderBy(p => p.PeerId))
@@ -302,7 +310,8 @@ public sealed partial class VoiceClient : IAsyncDisposable
                 peer.IsMuted,
                 speaking,
                 peer.Volume,
-                peer.IsStreaming));
+                peer.IsStreaming,
+                peer.IsStreaming ? peer.StreamViewers : 0));
         }
 
         return list;
@@ -473,13 +482,24 @@ public sealed partial class VoiceClient : IAsyncDisposable
                 if (msg.PeerId.Value == LocalPeerId)
                 {
                     _isLocalStreaming = msg.IsStreaming.Value;
+                    _localStreamViewers = msg.ViewerCount ?? 0;
                     ParticipantsChanged?.Invoke();
                 }
                 else if (_remotePeers.TryGetValue(msg.PeerId.Value, out var streamingPeer))
                 {
                     streamingPeer.IsStreaming = msg.IsStreaming.Value;
+                    streamingPeer.StreamViewers = msg.ViewerCount ?? 0;
                     ParticipantsChanged?.Invoke();
                 }
+                break;
+
+            case ControlMessageType.ChatUpdated when msg.Chat != null:
+                ChatMessageUpdated?.Invoke(msg.Chat);
+                break;
+
+            case ControlMessageType.PeerTyping when msg.PeerId is ushort typingId && typingId != LocalPeerId:
+                if (_remotePeers.TryGetValue(typingId, out var typingPeer))
+                    PeerTyping?.Invoke(typingId, typingPeer.Nickname);
                 break;
 
             case ControlMessageType.Pong when msg.ClientTicksMs.HasValue:
@@ -510,6 +530,7 @@ public sealed partial class VoiceClient : IAsyncDisposable
             existing.Nickname = p.Nickname;
             existing.IsMuted = p.IsMuted;
             existing.IsStreaming = p.IsStreaming;
+            existing.StreamViewers = p.StreamViewers;
             return;
         }
 
@@ -519,7 +540,8 @@ public sealed partial class VoiceClient : IAsyncDisposable
             Nickname = p.Nickname,
             IsHost = p.IsHost,
             IsMuted = p.IsMuted,
-            IsStreaming = p.IsStreaming
+            IsStreaming = p.IsStreaming,
+            StreamViewers = p.StreamViewers
         };
 
         if (!_remotePeers.TryAdd(p.PeerId, created))

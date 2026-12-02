@@ -12,7 +12,7 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
 {
     public const int MaxPeers = 16;
     public const int MaxNicknameLength = 32;
-    public const int MaxChatTextLength = 4000;
+    public const int MaxChatTextLength = ChatStore.MaxTextLength;
     public const int ChatHistorySize = 100;
     private const int MaxPendingHandshakes = 16;
     private static readonly TimeSpan ControlWriteTimeout = TimeSpan.FromSeconds(2);
@@ -25,6 +25,8 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
         public required bool IsHost { get; init; }
         public bool IsMuted { get; set; }
         public volatile bool IsStreaming;
+        public volatile int StreamViewers;
+        public DateTime LastTypingUtc { get; set; } = DateTime.MinValue;
         public TcpClient? Tcp { get; init; }
         public NetworkStream? Stream { get; init; }
         public SemaphoreSlim WriteLock { get; } = new(1, 1);
@@ -34,7 +36,7 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
         public Action<VoicePacket>? LocalVoiceSink { get; init; }
         public ConcurrentDictionary<TcpClient, byte> DataConnections { get; } = new();
 
-        public PeerInfo ToPeerInfo() => new(PeerId, Nickname, IsHost, IsMuted, IsStreaming);
+        public PeerInfo ToPeerInfo() => new(PeerId, Nickname, IsHost, IsMuted, IsStreaming, IsStreaming ? StreamViewers : 0);
     }
 
     private readonly IPAddress _bindAddress;
@@ -44,9 +46,7 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
     private ushort _nextPeerId = 2;
     private int _pendingHandshakes;
 
-    private readonly object _chatLock = new();
-    private readonly Queue<ChatMessageInfo> _chatHistory = new();
-    private long _nextMessageId;
+    private readonly ChatStore _chat = new(ChatHistorySize);
 
     private TcpListener? _tcpListener;
     private UdpClient? _udpClient;
@@ -121,15 +121,17 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
         if (!_peers.TryGetValue(1, out var hostPeer))
             return;
 
+        if (IsChatCommand(message.Type))
+        {
+            _ = HandleChatCommandAsync(hostPeer, message);
+            return;
+        }
+
         switch (message.Type)
         {
             case ControlMessageType.MuteState when message.IsMuted.HasValue:
                 hostPeer.IsMuted = message.IsMuted.Value;
                 _ = BroadcastControlAsync(ControlMessage.CreatePeerMuteChanged(1, hostPeer.IsMuted), excludePeerId: 1);
-                break;
-
-            case ControlMessageType.ChatSend:
-                _ = PostChatAsync(hostPeer, message.Text, attachment: null);
                 break;
 
             case ControlMessageType.Leave:
@@ -282,8 +284,8 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
                         await BroadcastControlAsync(ControlMessage.CreatePeerMuteChanged(peer.PeerId, peer.IsMuted), excludePeerId: peer.PeerId).ConfigureAwait(false);
                         break;
 
-                    case ControlMessageType.ChatSend:
-                        await PostChatAsync(peer, msg.Text, attachment: null).ConfigureAwait(false);
+                    case var t when IsChatCommand(t):
+                        await HandleChatCommandAsync(peer, msg).ConfigureAwait(false);
                         break;
 
                     case ControlMessageType.Leave:
@@ -321,38 +323,56 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
         await BroadcastControlAsync(ControlMessage.CreatePeerLeft(peerId), excludePeerId: peerId).ConfigureAwait(false);
     }
 
-    private IReadOnlyList<ChatMessageInfo> SnapshotChatHistory()
-    {
-        lock (_chatLock)
-            return _chatHistory.ToList();
-    }
+    private IReadOnlyList<ChatMessageInfo> SnapshotChatHistory() => _chat.Snapshot();
 
-    private async Task<ChatMessageInfo?> PostChatAsync(ConnectedPeer from, string? text, ChatAttachment? attachment)
+    private static bool IsChatCommand(ControlMessageType type) => type is
+        ControlMessageType.ChatSend or ControlMessageType.ChatEdit or ControlMessageType.ChatDelete or
+        ControlMessageType.ChatReact or ControlMessageType.Typing;
+
+    private async Task<ChatMessageInfo?> PostChatAsync(ConnectedPeer from, string? text, ChatAttachment? attachment, long? replyToId = null)
     {
-        string cleaned = (text ?? "").Replace("\r\n", "\n").Trim();
-        if (cleaned.Length > MaxChatTextLength)
-            cleaned = cleaned[..MaxChatTextLength];
-        if (cleaned.Length == 0 && attachment == null)
+        var chat = _chat.Post(from.PeerId, from.Nickname, text, attachment, replyToId);
+        if (chat == null)
             return null;
-
-        ChatMessageInfo chat;
-        lock (_chatLock)
-        {
-            chat = new ChatMessageInfo(
-                ++_nextMessageId,
-                from.PeerId,
-                from.Nickname,
-                cleaned,
-                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                attachment);
-            _chatHistory.Enqueue(chat);
-            while (_chatHistory.Count > ChatHistorySize)
-                _chatHistory.Dequeue();
-        }
 
         // Everyone, the author included, gets the message from the server: one ordering for all.
         await BroadcastControlAsync(ControlMessage.CreateChatMessage(chat), excludePeerId: 0).ConfigureAwait(false);
         return chat;
+    }
+
+    private async Task HandleChatCommandAsync(ConnectedPeer peer, ControlMessage msg)
+    {
+        ChatMessageInfo? updated = null;
+        switch (msg.Type)
+        {
+            case ControlMessageType.ChatSend:
+                await PostChatAsync(peer, msg.Text, attachment: null, msg.ReplyToId).ConfigureAwait(false);
+                return;
+
+            case ControlMessageType.ChatEdit when msg.MessageId is long editId:
+                updated = _chat.Edit(peer.PeerId, editId, msg.Text);
+                break;
+
+            case ControlMessageType.ChatDelete when msg.MessageId is long deleteId:
+                updated = _chat.Delete(peer.PeerId, peer.IsHost, deleteId);
+                break;
+
+            case ControlMessageType.ChatReact when msg.MessageId is long reactId:
+                updated = _chat.ToggleReaction(peer.PeerId, reactId, msg.Emoji);
+                break;
+
+            case ControlMessageType.Typing:
+                // At most one typing notice per second per peer reaches the others.
+                var now = DateTime.UtcNow;
+                if (now - peer.LastTypingUtc < TimeSpan.FromSeconds(1))
+                    return;
+                peer.LastTypingUtc = now;
+                await BroadcastControlAsync(ControlMessage.CreatePeerTyping(peer.PeerId), excludePeerId: peer.PeerId).ConfigureAwait(false);
+                return;
+        }
+
+        if (updated != null)
+            await BroadcastControlAsync(ControlMessage.CreateChatUpdated(updated), excludePeerId: 0).ConfigureAwait(false);
     }
 
     private async Task UdpReceiveLoopAsync(CancellationToken ct)

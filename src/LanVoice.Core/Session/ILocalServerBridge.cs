@@ -7,7 +7,8 @@ public sealed record LocalJoinResult(ushort PeerId, uint SessionToken, List<Peer
 public interface ILocalStreamPublisher : IDisposable
 {
     bool IsActive { get; }
-    void PublishFrame(byte[] jpegFrame);
+    /// <summary>Publishes a wrapped media frame (see MediaFrame).</summary>
+    void PublishFrame(byte[] mediaFrame);
 }
 
 public interface ILocalServerBridge
@@ -17,7 +18,8 @@ public interface ILocalServerBridge
     void SendLocalVoice(VoicePacket packet);
     void LeaveLocal();
 
-    Task<ChatAttachment> UploadLocalFileAsync(string sourcePath, string? text, IProgress<long>? progress, CancellationToken ct);
+    Task<ChatAttachment> UploadLocalFileAsync(string sourcePath, string? text, IProgress<long>? progress, CancellationToken ct,
+        bool isSticker = false, long? replyToId = null);
     Stream OpenLocalFile(string fileId, out long size);
     ILocalStreamPublisher StartLocalStream();
     IDisposable SubscribeLocalStream(ushort publisherPeerId, Action<byte[]> onFrame, Action onEnded);

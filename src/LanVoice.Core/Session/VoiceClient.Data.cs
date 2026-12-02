@@ -9,32 +9,79 @@ public interface IScreenShareSession : IAsyncDisposable
 {
     bool IsActive { get; }
 
-    /// <summary>True when a frame can be sent right now (lets the capturer skip encoding while the network is busy).</summary>
-    bool IsReadyForFrame { get; }
+    /// <summary>True when no picture is waiting to be sent (lets the capturer skip encoding while the network is busy).</summary>
+    bool IsReadyForVideo { get; }
 
     /// <summary>Completes when the share ends (stopped locally, by the host, or on disconnect).</summary>
     Task Completion { get; }
 
-    /// <summary>Sends a JPEG frame. Returns false if the frame was dropped because the previous one is still in flight.</summary>
-    bool TrySendFrame(byte[] jpegFrame);
+    /// <summary>Queues a JPEG picture; a newer picture replaces one that has not been sent yet.</summary>
+    bool TrySendVideo(byte[] jpeg);
+
+    /// <summary>Queues an Opus packet (48 kHz stereo, 20 ms). Audio is sent before pending video.</summary>
+    bool TrySendAudio(byte[] opusPacket);
 }
 
 public sealed partial class VoiceClient
 {
     private static readonly TimeSpan DataConnectTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan DataIdleTimeout = TimeSpan.FromSeconds(30);
+    private long _lastTypingSentMs = -10_000;
 
-    public Task SendChatAsync(string text)
+    // ---------------- Chat ----------------
+
+    public Task SendChatAsync(string text, long? replyToId = null)
     {
-        if (!_isConnected)
-            throw new InvalidOperationException("Нет подключения к комнате.");
+        EnsureConnectedForChat();
         if (string.IsNullOrWhiteSpace(text))
             return Task.CompletedTask;
 
-        return SendControlAsync(ControlMessage.CreateChatSend(text), CancellationToken.None);
+        Interlocked.Exchange(ref _lastTypingSentMs, -10_000);
+        return SendControlAsync(ControlMessage.CreateChatSend(text, replyToId), CancellationToken.None);
     }
 
-    public async Task UploadFileAsync(string path, string? text, IProgress<double>? progress, CancellationToken ct)
+    public Task EditChatAsync(long messageId, string text)
+    {
+        EnsureConnectedForChat();
+        return SendControlAsync(ControlMessage.CreateChatEdit(messageId, text), CancellationToken.None);
+    }
+
+    public Task DeleteChatAsync(long messageId)
+    {
+        EnsureConnectedForChat();
+        return SendControlAsync(ControlMessage.CreateChatDelete(messageId), CancellationToken.None);
+    }
+
+    public Task ToggleReactionAsync(long messageId, string emoji)
+    {
+        EnsureConnectedForChat();
+        return SendControlAsync(ControlMessage.CreateChatReact(messageId, emoji), CancellationToken.None);
+    }
+
+    /// <summary>Call on every keystroke in the message box; sends at most one notice per 3 seconds.</summary>
+    public Task NotifyTypingAsync()
+    {
+        if (!_isConnected)
+            return Task.CompletedTask;
+
+        long now = _clock.ElapsedMilliseconds;
+        long last = Interlocked.Read(ref _lastTypingSentMs);
+        if (now - last < 3000 || Interlocked.CompareExchange(ref _lastTypingSentMs, now, last) != last)
+            return Task.CompletedTask;
+
+        return SendControlAsync(ControlMessage.CreateTyping(), CancellationToken.None);
+    }
+
+    private void EnsureConnectedForChat()
+    {
+        if (!_isConnected)
+            throw new InvalidOperationException("Нет подключения к комнате.");
+    }
+
+    // ---------------- Files ----------------
+
+    public async Task UploadFileAsync(string path, string? text, IProgress<double>? progress, CancellationToken ct,
+        bool isSticker = false, long? replyToId = null)
     {
         var info = new FileInfo(path);
         if (!info.Exists)
@@ -47,14 +94,14 @@ public sealed partial class VoiceClient
 
         if (_localBridge is { } bridge)
         {
-            await bridge.UploadLocalFileAsync(path, text, byteProgress, ct).ConfigureAwait(false);
+            await bridge.UploadLocalFileAsync(path, text, byteProgress, ct, isSticker, replyToId).ConfigureAwait(false);
             progress?.Report(1);
             return;
         }
 
         var hello = ControlMessage.CreateDataHello(
             DataPurpose.Upload, LocalPeerId, _sessionToken,
-            fileName: info.Name, fileSize: info.Length, text: text);
+            fileName: info.Name, fileSize: info.Length, text: text, isSticker: isSticker, replyToId: replyToId);
 
         var (tcp, _) = await OpenDataConnectionAsync(hello, ct).ConfigureAwait(false);
         using var _tcpScope = tcp;
@@ -121,6 +168,8 @@ public sealed partial class VoiceClient
         }
     }
 
+    // ---------------- Screen sharing ----------------
+
     public async Task<IScreenShareSession> StartScreenShareAsync(CancellationToken ct)
     {
         if (_localBridge is { } bridge)
@@ -131,13 +180,28 @@ public sealed partial class VoiceClient
         return new RemoteScreenShare(tcp);
     }
 
-    /// <summary>Receives frames of another participant's stream until it ends or <paramref name="ct"/> is cancelled.</summary>
-    public async Task WatchStreamAsync(ushort publisherPeerId, Action<byte[]> onFrame, CancellationToken ct)
+    /// <summary>
+    /// Receives another participant's stream until it ends or <paramref name="ct"/> is cancelled.
+    /// <paramref name="onVideo"/> gets JPEG pictures, <paramref name="onAudio"/> gets Opus packets (48 kHz stereo).
+    /// Callbacks run on a background thread.
+    /// </summary>
+    public async Task WatchStreamAsync(ushort publisherPeerId, Action<byte[]> onVideo, Action<byte[]>? onAudio, CancellationToken ct)
     {
+        void Dispatch(byte[] frame)
+        {
+            if (!MediaFrame.TryGetKind(frame, out var kind))
+                return;
+            byte[] payload = frame.AsSpan(1).ToArray();
+            if (kind == MediaFrameKind.Video)
+                onVideo(payload);
+            else
+                onAudio?.Invoke(payload);
+        }
+
         if (_localBridge is { } bridge)
         {
             var ended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            using var subscription = bridge.SubscribeLocalStream(publisherPeerId, onFrame, () => ended.TrySetResult());
+            using var subscription = bridge.SubscribeLocalStream(publisherPeerId, Dispatch, () => ended.TrySetResult());
             using var reg = ct.Register(() => ended.TrySetCanceled(ct));
             await ended.Task.ConfigureAwait(false);
             return;
@@ -156,7 +220,7 @@ public sealed partial class VoiceClient
                 var frame = await BinaryFraming.ReadFrameAsync(stream, ct).ConfigureAwait(false);
                 if (frame == null)
                     break;
-                onFrame(frame);
+                Dispatch(frame);
             }
         }
         catch (Exception ex) when (ct.IsCancellationRequested && ex is IOException or ObjectDisposedException or SocketException)
@@ -211,17 +275,22 @@ public sealed partial class VoiceClient
         public LocalScreenShare(ILocalStreamPublisher publisher) => _publisher = publisher;
 
         public bool IsActive => _publisher.IsActive;
-        public bool IsReadyForFrame => _publisher.IsActive;
+        public bool IsReadyForVideo => _publisher.IsActive;
         public Task Completion => _completion.Task;
 
-        public bool TrySendFrame(byte[] jpegFrame)
+        public bool TrySendVideo(byte[] jpeg) => Publish(MediaFrameKind.Video, jpeg);
+        public bool TrySendAudio(byte[] opusPacket) => Publish(MediaFrameKind.Audio, opusPacket);
+
+        private bool Publish(MediaFrameKind kind, byte[] payload)
         {
             if (!_publisher.IsActive)
             {
                 _completion.TrySetResult();
                 return false;
             }
-            _publisher.PublishFrame(jpegFrame);
+            if (payload.Length == 0)
+                return false;
+            _publisher.PublishFrame(MediaFrame.Wrap(kind, payload));
             return true;
         }
 
@@ -239,7 +308,7 @@ public sealed partial class VoiceClient
         private readonly NetworkStream _stream;
         private readonly CancellationTokenSource _cts = new();
         private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private int _sending;
+        private readonly MediaQueue _queue = new(maxAudioPackets: 50);
 
         public RemoteScreenShare(TcpClient tcp)
         {
@@ -253,41 +322,40 @@ public sealed partial class VoiceClient
                 catch { }
                 End();
             });
+
+            _ = Task.Run(WriterLoopAsync);
         }
 
         public bool IsActive => !_completion.Task.IsCompleted;
-        public bool IsReadyForFrame => IsActive && Volatile.Read(ref _sending) == 0;
+        public bool IsReadyForVideo => IsActive && !_queue.HasPendingVideo;
         public Task Completion => _completion.Task;
 
-        public bool TrySendFrame(byte[] jpegFrame)
-        {
-            if (!IsActive || Interlocked.CompareExchange(ref _sending, 1, 0) != 0)
-                return false;
+        public bool TrySendVideo(byte[] jpeg) => IsActive && jpeg.Length > 0 && _queue.Push(MediaFrame.Wrap(MediaFrameKind.Video, jpeg));
+        public bool TrySendAudio(byte[] opusPacket) => IsActive && opusPacket.Length > 0 && _queue.Push(MediaFrame.Wrap(MediaFrameKind.Audio, opusPacket));
 
-            _ = Task.Run(async () =>
+        private async Task WriterLoopAsync()
+        {
+            try
             {
-                try
+                await foreach (var frame in _queue.ReadAllAsync(_cts.Token).ConfigureAwait(false))
                 {
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
                     timeout.CancelAfter(TimeSpan.FromSeconds(10));
-                    await BinaryFraming.WriteFrameAsync(_stream, jpegFrame, timeout.Token).ConfigureAwait(false);
+                    await BinaryFraming.WriteFrameAsync(_stream, frame, timeout.Token).ConfigureAwait(false);
                 }
-                catch
-                {
-                    End();
-                }
-                finally
-                {
-                    Volatile.Write(ref _sending, 0);
-                }
-            });
-            return true;
+            }
+            catch
+            {
+                // Network failure or cancellation: the share is over.
+            }
+            End();
         }
 
         private void End()
         {
             if (_completion.TrySetResult())
             {
+                _queue.Complete();
                 try { _cts.Cancel(); } catch (ObjectDisposedException) { }
                 try { _tcp.Dispose(); } catch { }
             }
