@@ -157,7 +157,7 @@ public sealed class RoomListener : IAsyncDisposable
     {
         var token = _cts.Token;
         using var pruneTimer = new PeriodicTimer(TimeSpan.FromSeconds(2));
-        _ = Task.Run(async () =>
+        var pruneTask = Task.Run(async () =>
         {
             try
             {
@@ -173,27 +173,35 @@ public sealed class RoomListener : IAsyncDisposable
             catch (OperationCanceledException) { }
         });
 
-        while (!token.IsCancellationRequested)
+        try
         {
-            UdpReceiveResult result;
-            try { result = await _udp.ReceiveAsync(token).ConfigureAwait(false); }
-            catch (OperationCanceledException) { break; }
-            catch (ObjectDisposedException) { break; }
-            catch (SocketException) { continue; }
-
-            var room = TryParse(result.Buffer, result.RemoteEndPoint.Address);
-            if (room == null)
-                continue;
-
-            bool isNew;
-            lock (_sync)
+            while (!token.IsCancellationRequested)
             {
-                string key = room.Endpoint;
-                isNew = !_rooms.TryGetValue(key, out var old) || old.Room != room;
-                _rooms[key] = (room, DateTime.UtcNow);
+                UdpReceiveResult result;
+                try { result = await _udp.ReceiveAsync(token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { break; }
+                catch (ObjectDisposedException) { break; }
+                catch (SocketException) { continue; }
+
+                var room = TryParse(result.Buffer, result.RemoteEndPoint.Address);
+                if (room == null)
+                    continue;
+
+                bool isNew;
+                lock (_sync)
+                {
+                    string key = room.Endpoint;
+                    isNew = !_rooms.TryGetValue(key, out var old) || old.Room != room;
+                    _rooms[key] = (room, DateTime.UtcNow);
+                }
+                if (isNew)
+                    RoomsChanged?.Invoke();
             }
-            if (isNew)
-                RoomsChanged?.Invoke();
+        }
+        finally
+        {
+            try { await pruneTask.ConfigureAwait(false); }
+            catch (OperationCanceledException) { }
         }
     }
 

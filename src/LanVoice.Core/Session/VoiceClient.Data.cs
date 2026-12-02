@@ -18,6 +18,9 @@ public interface IScreenShareSession : IAsyncDisposable
     /// <summary>Queues a JPEG picture; a newer picture replaces one that has not been sent yet.</summary>
     bool TrySendVideo(byte[] jpeg);
 
+    /// <summary>Queues an H.264 Annex-B access unit.</summary>
+    bool TrySendH264(bool isKeyframe, ReadOnlySpan<byte> annexBAu);
+
     /// <summary>Queues an Opus packet (48 kHz stereo, 20 ms). Audio is sent before pending video.</summary>
     bool TrySendAudio(byte[] opusPacket);
 }
@@ -185,17 +188,33 @@ public sealed partial class VoiceClient
     /// <paramref name="onVideo"/> gets JPEG pictures, <paramref name="onAudio"/> gets Opus packets (48 kHz stereo).
     /// Callbacks run on a background thread.
     /// </summary>
-    public async Task WatchStreamAsync(ushort publisherPeerId, Action<byte[]> onVideo, Action<byte[]>? onAudio, CancellationToken ct)
+    public Task WatchStreamAsync(ushort publisherPeerId, Action<byte[]> onVideo, Action<byte[]>? onAudio, CancellationToken ct) =>
+        WatchStreamAsync(publisherPeerId, onVideo, onAudio, onH264: null, ct);
+
+    public async Task WatchStreamAsync(
+        ushort publisherPeerId,
+        Action<byte[]> onVideo,
+        Action<byte[]>? onAudio,
+        Action<bool, byte[]>? onH264,
+        CancellationToken ct)
     {
         void Dispatch(byte[] frame)
         {
             if (!MediaFrame.TryGetKind(frame, out var kind))
                 return;
-            byte[] payload = frame.AsSpan(1).ToArray();
             if (kind == MediaFrameKind.Video)
-                onVideo(payload);
+            {
+                onVideo(frame.AsSpan(1).ToArray());
+            }
+            else if (kind == MediaFrameKind.VideoH264)
+            {
+                if (MediaFrame.TryUnwrapH264Payload(frame.AsSpan(1), out bool isKey, out var au))
+                    onH264?.Invoke(isKey, au.ToArray());
+            }
             else
-                onAudio?.Invoke(payload);
+            {
+                onAudio?.Invoke(frame.AsSpan(1).ToArray());
+            }
         }
 
         if (_localBridge is { } bridge)
@@ -240,7 +259,8 @@ public sealed partial class VoiceClient
         if (!_isConnected || _dataBindAddress == null || _dataHostAddress == null)
             throw new InvalidOperationException("Нет подключения к комнате.");
 
-        var tcp = new TcpClient(new IPEndPoint(_dataBindAddress, 0)) { NoDelay = true };
+        var tcp = BindTcpClient(_dataBindAddress);
+        tcp.NoDelay = true;
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -279,6 +299,18 @@ public sealed partial class VoiceClient
         public Task Completion => _completion.Task;
 
         public bool TrySendVideo(byte[] jpeg) => Publish(MediaFrameKind.Video, jpeg);
+        public bool TrySendH264(bool isKeyframe, ReadOnlySpan<byte> annexBAu)
+        {
+            if (!_publisher.IsActive)
+            {
+                _completion.TrySetResult();
+                return false;
+            }
+            if (annexBAu.IsEmpty)
+                return false;
+            _publisher.PublishFrame(MediaFrame.WrapH264(isKeyframe, annexBAu));
+            return true;
+        }
         public bool TrySendAudio(byte[] opusPacket) => Publish(MediaFrameKind.Audio, opusPacket);
 
         private bool Publish(MediaFrameKind kind, byte[] payload)
@@ -331,6 +363,8 @@ public sealed partial class VoiceClient
         public Task Completion => _completion.Task;
 
         public bool TrySendVideo(byte[] jpeg) => IsActive && jpeg.Length > 0 && _queue.Push(MediaFrame.Wrap(MediaFrameKind.Video, jpeg));
+        public bool TrySendH264(bool isKeyframe, ReadOnlySpan<byte> annexBAu) =>
+            IsActive && !annexBAu.IsEmpty && _queue.Push(MediaFrame.WrapH264(isKeyframe, annexBAu));
         public bool TrySendAudio(byte[] opusPacket) => IsActive && opusPacket.Length > 0 && _queue.Push(MediaFrame.Wrap(MediaFrameKind.Audio, opusPacket));
 
         private async Task WriterLoopAsync()

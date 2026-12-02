@@ -117,4 +117,22 @@ public class ReconnectAndDiscoveryTests
             window.Close();
         }, TimeSpan.FromSeconds(90));
     }
+
+    [Fact]
+    public void ParticipantViewItem_AllowsVolumeUpTo1000Percent()
+    {
+        float reported = 0f;
+        var item = new ParticipantViewItem(
+            new ParticipantSnapshot(2, "Friend", IsHost: false, IsMuted: false, IsSpeaking: false, Volume: 1.0f),
+            isLocal: false,
+            (_, vol) => reported = vol);
+
+        item.VolumePercent = 1000f;
+        Assert.Equal(1000f, item.VolumePercent);
+        Assert.Equal(10.0f, reported);
+        Assert.Equal("1000%", item.VolumeLabel);
+
+        item.VolumePercent = 1500f;
+        Assert.Equal(1000f, item.VolumePercent);
+    }
 }

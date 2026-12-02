@@ -211,6 +211,7 @@ public sealed class WasapiAudioEngine : IDisposable
 
     public void StartInput(string? deviceId)
     {
+        string? error = null;
         lock (_lock)
         {
             _capturePipeline?.Dispose();
@@ -222,27 +223,39 @@ public sealed class WasapiAudioEngine : IDisposable
                 var device = ResolveDevice(enumerator, DataFlow.Capture, deviceId);
                 if (device == null)
                 {
-                    _onAudioError("Не найден активный микрофон.");
-                    return;
+                    error = "Не найден активный микрофон.";
                 }
-
-                // A stream that stops with an error (device unplugged, format change) is reported
-                // as lost so the owner can reopen it instead of leaving the app silent.
-                _capturePipeline = new CapturePipeline(device, _onCaptureFrame, msg =>
+                else
                 {
-                    _onAudioError(msg);
-                    _onStreamLost(true);
-                }, () => _noiseSuppressionEnabled);
+                    // A stream that stops with an error (device unplugged, format change) is reported
+                    // as lost so the owner can reopen it instead of leaving the app silent.
+                    CapturePipeline? created = null;
+                    created = new CapturePipeline(device, _onCaptureFrame, msg =>
+                    {
+                        bool isCurrent;
+                        lock (_lock)
+                            isCurrent = ReferenceEquals(_capturePipeline, created);
+                        if (!isCurrent)
+                            return;
+                        _onAudioError(msg);
+                        _onStreamLost(true);
+                    }, () => _noiseSuppressionEnabled);
+                    _capturePipeline = created;
+                }
             }
             catch (Exception ex)
             {
-                _onAudioError($"Не удалось открыть микрофон: {ex.Message}");
+                error = $"Не удалось открыть микрофон: {ex.Message}";
             }
         }
+
+        if (error != null)
+            _onAudioError(error);
     }
 
     public void StartOutput(string? deviceId)
     {
+        string? error = null;
         lock (_lock)
         {
             StopOutputLocked();
@@ -255,52 +268,61 @@ public sealed class WasapiAudioEngine : IDisposable
                 device = ResolveDevice(enumerator, DataFlow.Render, deviceId);
                 if (device == null)
                 {
-                    _onAudioError("Не найдено активное устройство вывода звука.");
-                    return;
+                    error = "Не найдено активное устройство вывода звука.";
                 }
-
-                wasapiOut = new WasapiOut(device, AudioClientShareMode.Shared, useEventSync: true, latency: 40);
-                using var audioClient = device.CreateAudioClient();
-                var targetFmt = audioClient.MixFormat;
-
-                ISampleProvider provider = new VoiceMixerSampleProvider(_onOutputPull, Sfx);
-                if (targetFmt.SampleRate != AudioConstants.SampleRate)
-                    provider = new WdlResamplingSampleProvider(provider, targetFmt.SampleRate);
-
-                if (targetFmt.Channels == 2)
-                    provider = provider.ToStereo();
-                else if (targetFmt.Channels > 2)
+                else
                 {
-                    var mux = new MultiplexingSampleProvider([provider], targetFmt.Channels);
-                    for (int ch = 0; ch < targetFmt.Channels; ch++)
-                        mux.ConnectInputToOutput(0, ch);
-                    provider = mux;
-                }
+                    wasapiOut = new WasapiOut(device, AudioClientShareMode.Shared, useEventSync: true, latency: 60);
+                    using var audioClient = device.CreateAudioClient();
+                    var targetFmt = audioClient.MixFormat;
 
-                wasapiOut.PlaybackStopped += (_, args) =>
-                {
-                    if (args.Exception != null)
+                    ISampleProvider provider = new VoiceMixerSampleProvider(_onOutputPull, Sfx);
+                    if (targetFmt.SampleRate != AudioConstants.SampleRate)
+                        provider = new WdlResamplingSampleProvider(provider, targetFmt.SampleRate);
+
+                    if (targetFmt.Channels == 2)
+                        provider = provider.ToStereo();
+                    else if (targetFmt.Channels > 2)
                     {
+                        var mux = new MultiplexingSampleProvider([provider], targetFmt.Channels);
+                        mux.ConnectInputToOutput(0, 0);
+                        mux.ConnectInputToOutput(0, 1);
+                        provider = mux;
+                    }
+
+                    var activeOut = wasapiOut;
+                    activeOut.PlaybackStopped += (_, args) =>
+                    {
+                        if (args.Exception == null)
+                            return;
+                        bool isCurrent;
+                        lock (_lock)
+                            isCurrent = ReferenceEquals(_wasapiOut, activeOut);
+                        if (!isCurrent)
+                            return;
                         _onAudioError($"Ошибка вывода звука: {args.Exception.Message}");
                         _onStreamLost(false);
-                    }
-                };
+                    };
 
-                wasapiOut.Init(provider);
-                wasapiOut.Play();
-                _wasapiOut = wasapiOut;
-                _outputDevice = device;
-                wasapiOut = null;
-                device = null;
+                    wasapiOut.Init(provider);
+                    wasapiOut.Play();
+                    _wasapiOut = wasapiOut;
+                    _outputDevice = device;
+                    wasapiOut = null;
+                    device = null;
+                }
             }
             catch (Exception ex)
             {
                 try { wasapiOut?.Stop(); } catch { }
                 wasapiOut?.Dispose();
                 device?.Dispose();
-                _onAudioError($"Не удалось открыть устройство вывода: {ex.Message}");
+                error = $"Не удалось открыть устройство вывода: {ex.Message}";
             }
         }
+
+        if (error != null)
+            _onAudioError(error);
     }
 
     private void StopOutputLocked()

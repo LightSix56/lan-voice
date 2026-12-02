@@ -119,6 +119,7 @@ public sealed class StreamAudioPlayer : IDisposable
     {
         private readonly BufferedWaveProvider _buffer;
         private readonly ISampleProvider _source;
+        private readonly byte[] _drainScratch = new byte[4096];
         private bool _playing;
 
         public JitterProvider(BufferedWaveProvider buffer)
@@ -144,11 +145,20 @@ public sealed class StreamAudioPlayer : IDisposable
 
             if (buffered > TimeSpan.FromMilliseconds(400))
             {
-                // Network hiccup delivered a burst: drop the backlog instead of lagging behind the picture.
+                // Network hiccup delivered a burst: drop the backlog without allocating in LOH.
                 int dropBytes = _buffer.BufferedBytes - _buffer.WaveFormat.AverageBytesPerSecond / 10;
                 dropBytes -= dropBytes % _buffer.WaveFormat.BlockAlign;
-                if (dropBytes > 0)
-                    _buffer.Read(new byte[dropBytes]);
+                while (dropBytes > 0)
+                {
+                    int chunk = Math.Min(dropBytes, _drainScratch.Length);
+                    chunk -= chunk % _buffer.WaveFormat.BlockAlign;
+                    if (chunk <= 0)
+                        break;
+                    int drained = _buffer.Read(_drainScratch.AsSpan(0, chunk));
+                    if (drained <= 0)
+                        break;
+                    dropBytes -= drained;
+                }
             }
 
             int read = _source.Read(buffer);
@@ -221,6 +231,8 @@ public sealed class StreamAudioPlayer : IDisposable
             // No output device: the stream is still watchable without sound.
             _output?.Dispose();
             _output = null;
+            _device?.Dispose();
+            _device = null;
         }
     }
 
@@ -279,7 +291,11 @@ public sealed class StreamAudioPlayer : IDisposable
             }
             catch { }
         }
-        return enumerator.TryGetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia, out var dev) ? dev : null;
+        return enumerator.TryGetDefaultAudioEndpoint(DataFlow.Render, Role.Communications, out var comm)
+            ? comm
+            : enumerator.TryGetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia, out var dev)
+                ? dev
+                : null;
     }
 
     public void Dispose()

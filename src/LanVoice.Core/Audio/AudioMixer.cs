@@ -12,7 +12,7 @@ public static class AudioMixer
 
         for (int p = 0; p < inputs.Count; p++)
         {
-            float vol = Math.Clamp(inputs[p].Volume, 0f, 2f);
+            float vol = Math.Clamp(inputs[p].Volume, 0f, 10f);
             if (vol <= 0f)
                 continue;
 

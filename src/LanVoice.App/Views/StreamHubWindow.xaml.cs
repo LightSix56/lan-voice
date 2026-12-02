@@ -3,9 +3,11 @@ using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using LanVoice.App.Audio;
+using LanVoice.App.Sharing;
 using LanVoice.App.ViewModels;
 
 namespace LanVoice.App.Views;
@@ -19,8 +21,13 @@ public partial class StreamHubWindow : Window
     private readonly MainViewModel _vm;
     private readonly StreamAudioPlayer _audio;
     private readonly Stopwatch _fpsClock = Stopwatch.StartNew();
+    private readonly object _h264Lock = new();
     private CancellationTokenSource? _watchCts;
+    private H264VideoDecoder? _h264Decoder;
+    private WriteableBitmap? _h264Bitmap;
     private BitmapSource? _pending;
+    private (byte[] Bgra, int Width, int Height)? _pendingBgra;
+    private byte[] _bgraStaging = [];
     private int _renderQueued;
     private int _framesThisSecond;
     private int _generation;
@@ -67,6 +74,14 @@ public partial class StreamHubWindow : Window
         string nick = _vm.Participants.FirstOrDefault(p => p.PeerId == peerId)?.Nickname ?? $"#{peerId}";
         Title = $"Трансляция: {nick} — LanVoice";
         Picture.Source = null;
+        _h264Bitmap = null;
+        _pending = null;
+        _pendingBgra = null;
+        lock (_h264Lock)
+        {
+            _h264Decoder?.Dispose();
+            _h264Decoder = null;
+        }
         Overlay.Text = $"Подключение к трансляции {nick}…";
         Overlay.Visibility = Visibility.Visible;
         Stats.Text = nick;
@@ -77,7 +92,12 @@ public partial class StreamHubWindow : Window
     {
         try
         {
-            await _vm.Client.WatchStreamAsync(peerId, jpeg => OnVideo(jpeg, generation), _audio.Push, ct);
+            await _vm.Client.WatchStreamAsync(
+                peerId,
+                jpeg => OnVideo(jpeg, generation),
+                _audio.Push,
+                (isKey, au) => OnH264(isKey, au, generation),
+                ct);
             if (generation != _generation)
                 return;
 
@@ -105,6 +125,44 @@ public partial class StreamHubWindow : Window
     }
 
     // Network thread: decode here, the UI thread only shows the newest picture.
+    private void OnH264(bool isKeyframe, byte[] annexBAu, int generation)
+    {
+        if (generation != Volatile.Read(ref _generation))
+            return;
+
+        byte[] copy;
+        int w, h;
+        lock (_h264Lock)
+        {
+            if (generation != Volatile.Read(ref _generation))
+                return;
+
+            try
+            {
+                _h264Decoder ??= new H264VideoDecoder();
+                if (!_h264Decoder.Decode(annexBAu, out var bgra, out w, out h))
+                    return;
+
+                int needed = w * 4 * h;
+                if (_bgraStaging.Length != needed)
+                    _bgraStaging = new byte[needed];
+                Buffer.BlockCopy(bgra, 0, _bgraStaging, 0, needed);
+                copy = _bgraStaging;
+                _pendingBgra = (copy, w, h);
+                _pending = null;
+            }
+            catch
+            {
+                _h264Decoder?.Dispose();
+                _h264Decoder = null;
+                return;
+            }
+        }
+
+        if (Interlocked.Exchange(ref _renderQueued, 1) == 0)
+            Dispatcher.BeginInvoke(RenderPending, DispatcherPriority.Render);
+    }
+
     private void OnVideo(byte[] jpeg, int generation)
     {
         BitmapSource bitmap;
@@ -123,6 +181,8 @@ public partial class StreamHubWindow : Window
         if (generation != Volatile.Read(ref _generation))
             return;
 
+        lock (_h264Lock)
+            _pendingBgra = null;
         Interlocked.Exchange(ref _pending, bitmap);
         if (Interlocked.Exchange(ref _renderQueued, 1) == 0)
             Dispatcher.BeginInvoke(RenderPending, DispatcherPriority.Render);
@@ -131,19 +191,38 @@ public partial class StreamHubWindow : Window
     private void RenderPending()
     {
         Volatile.Write(ref _renderQueued, 0);
-        var bitmap = Interlocked.Exchange(ref _pending, null);
-        if (bitmap == null)
+
+        BitmapSource? shownSource = null;
+        lock (_h264Lock)
+        {
+            if (_pendingBgra is { } raw)
+            {
+                _pendingBgra = null;
+                if (_h264Bitmap == null || _h264Bitmap.PixelWidth != raw.Width || _h264Bitmap.PixelHeight != raw.Height)
+                    _h264Bitmap = new WriteableBitmap(raw.Width, raw.Height, 96, 96, PixelFormats.Bgr32, null);
+
+                _h264Bitmap.WritePixels(new Int32Rect(0, 0, raw.Width, raw.Height), raw.Bgra, raw.Width * 4, 0);
+                shownSource = _h264Bitmap;
+            }
+        }
+        if (shownSource == null && Interlocked.Exchange(ref _pending, null) is { } bmp)
+        {
+            shownSource = bmp;
+        }
+
+        if (shownSource == null)
             return;
 
         bool first = Picture.Source == null;
-        Picture.Source = bitmap;
+        if (!ReferenceEquals(Picture.Source, shownSource))
+            Picture.Source = shownSource;
         Overlay.Visibility = Visibility.Collapsed;
         _framesThisSecond++;
 
         if (first || _fpsClock.ElapsedMilliseconds >= 1000)
         {
             string nick = _vm.Participants.FirstOrDefault(p => p.PeerId == CurrentPeerId)?.Nickname ?? "";
-            Stats.Text = $"{nick} · {bitmap.PixelWidth}×{bitmap.PixelHeight} · {_framesThisSecond} кадр/с · двойной клик / F11 — полный экран";
+            Stats.Text = $"{nick} · {shownSource.PixelWidth}×{shownSource.PixelHeight} · {_framesThisSecond} кадр/с · двойной клик / F11 — полный экран";
             _framesThisSecond = 0;
             _fpsClock.Restart();
         }
@@ -229,6 +308,11 @@ public partial class StreamHubWindow : Window
     {
         _generation++;
         _watchCts?.Cancel();
+        lock (_h264Lock)
+        {
+            _h264Decoder?.Dispose();
+            _h264Decoder = null;
+        }
         _audio.Dispose();
         base.OnClosed(e);
     }

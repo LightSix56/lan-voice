@@ -249,8 +249,9 @@ public static class ControlFraming
 
 public enum MediaFrameKind : byte
 {
-    Video = 1, // JPEG picture
-    Audio = 2  // Opus packet, 48 kHz stereo, 20 ms
+    Video = 1,     // JPEG picture
+    Audio = 2,     // Opus packet, 48 kHz stereo, 20 ms
+    VideoH264 = 3  // [1 byte flags: bit0=keyframe][H.264 Annex-B access unit]
 }
 
 /// <summary>Screen-share payloads: one kind byte followed by the encoded data.</summary>
@@ -264,13 +265,38 @@ public static class MediaFrame
         return frame;
     }
 
+    public static byte[] WrapH264(bool isKeyframe, ReadOnlySpan<byte> annexBAu)
+    {
+        byte[] frame = new byte[annexBAu.Length + 2];
+        frame[0] = (byte)MediaFrameKind.VideoH264;
+        frame[1] = isKeyframe ? (byte)1 : (byte)0;
+        annexBAu.CopyTo(frame.AsSpan(2));
+        return frame;
+    }
+
+    public static bool IsH264Keyframe(ReadOnlySpan<byte> frame) =>
+        frame.Length >= 3 && frame[0] == (byte)MediaFrameKind.VideoH264 && (frame[1] & 1) != 0;
+
+    public static bool TryUnwrapH264Payload(ReadOnlySpan<byte> payload, out bool isKeyframe, out ReadOnlySpan<byte> annexBAu)
+    {
+        if (payload.Length < 2)
+        {
+            isKeyframe = false;
+            annexBAu = ReadOnlySpan<byte>.Empty;
+            return false;
+        }
+        isKeyframe = (payload[0] & 1) != 0;
+        annexBAu = payload[1..];
+        return true;
+    }
+
     public static bool TryGetKind(ReadOnlySpan<byte> frame, out MediaFrameKind kind)
     {
         kind = default;
         if (frame.Length < 2)
             return false;
         kind = (MediaFrameKind)frame[0];
-        return kind is MediaFrameKind.Video or MediaFrameKind.Audio;
+        return kind is MediaFrameKind.Video or MediaFrameKind.Audio or MediaFrameKind.VideoH264;
     }
 }
 

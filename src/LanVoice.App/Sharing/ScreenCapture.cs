@@ -8,16 +8,16 @@ namespace LanVoice.App.Sharing;
 
 public sealed record MonitorItem(string DisplayName, int Left, int Top, int Width, int Height, bool IsPrimary);
 
-public sealed record SharePreset(string DisplayName, int MaxHeight, int Fps, int JpegQuality, string Hint);
+public sealed record SharePreset(string DisplayName, int MaxHeight, int Fps, int JpegQuality, string Hint, int BitrateBps = 3_500_000);
 
 public static class ScreenCatalog
 {
     public static readonly IReadOnlyList<SharePreset> Presets =
     [
-        new("720p · 15 к/с", 720, 15, 60, "Рекомендуется: баланс чёткости и плавности (~3–6 Мбит/с при движении)"),
-        new("1080p · 10 к/с", 1080, 10, 70, "Чёткий текст, нужна хорошая сеть"),
-        new("480p · 20 к/с", 480, 20, 55, "Для слабой сети или игр"),
-        new("Оригинал · 5 к/с", 2160, 5, 80, "Код и документы в исходном разрешении")
+        new("720p · 30 к/с", 720, 30, 65, "Рекомендуется: плавный GPU H.264 (~3.5 Мбит/с)", 3_500_000),
+        new("1080p · 30 к/с", 1080, 30, 75, "Чёткое видео и текст, GPU H.264 (~6 Мбит/с)", 6_000_000),
+        new("480p · 30 к/с", 480, 30, 55, "Для слабой сети (~1.8 Мбит/с)", 1_800_000),
+        new("Оригинал · 15 к/с", 2160, 15, 80, "Код и документы в исходном разрешении (~8 Мбит/с)", 8_000_000)
     ];
 
     public static List<MonitorItem> EnumerateMonitors()
@@ -76,6 +76,20 @@ public sealed class ScreenCapturer : IDisposable
             if (_dib == IntPtr.Zero || _bits == IntPtr.Zero)
                 throw new InvalidOperationException("Не удалось создать буфер захвата экрана.");
             _oldBitmap = SelectObject(_memDc, _dib);
+        }
+        catch
+        {
+            if (_dib != IntPtr.Zero)
+            {
+                DeleteObject(_dib);
+                _dib = IntPtr.Zero;
+            }
+            if (_memDc != IntPtr.Zero)
+            {
+                DeleteDC(_memDc);
+                _memDc = IntPtr.Zero;
+            }
+            throw;
         }
         finally
         {

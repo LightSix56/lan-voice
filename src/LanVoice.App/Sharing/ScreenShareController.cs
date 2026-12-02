@@ -3,7 +3,10 @@ using LanVoice.Core.Session;
 
 namespace LanVoice.App.Sharing;
 
-/// <summary>Captures a monitor or window at a fixed rate and pushes JPEG pictures into a screen-share session.</summary>
+/// <summary>
+/// Captures a monitor (DXGI GPU Desktop Duplication with GDI fallback) or window and encodes H.264 on GPU
+/// (Media Foundation Hardware MFT, with software H.264 / JPEG fallback).
+/// </summary>
 public sealed class ScreenShareController : IAsyncDisposable
 {
     private readonly IScreenShareSession _session;
@@ -36,13 +39,98 @@ public sealed class ScreenShareController : IAsyncDisposable
     {
         try
         {
-            using var source = _target.CreateSource();
-            byte[] latest = [];
-            int latestWidth = 0, latestHeight = 0, latestStride = 0;
-            bool dirty = false;
+            if (_target.Monitor != null)
+            {
+                if (RunDxgiMonitorLoop(_target.Monitor))
+                    return;
+            }
+
+            RunSoftwareCaptureLoop();
+        }
+        catch (Exception ex)
+        {
+            _onError($"Трансляция остановлена: {ex.Message}");
+        }
+    }
+
+    private bool RunDxgiMonitorLoop(MonitorItem monitor)
+    {
+        DxgiScreenCapturer? dxgi = null;
+        H264VideoEncoder? encoder = null;
+        try
+        {
+            dxgi = new DxgiScreenCapturer(monitor);
+            var (outW, outH) = ComputeTargetSize(dxgi.Width, dxgi.Height, _preset.MaxHeight);
+            encoder = new H264VideoEncoder(outW, outH, _preset.Fps, _preset.BitrateBps, dxgi.Device);
+        }
+        catch
+        {
+            encoder?.Dispose();
+            dxgi?.Dispose();
+            return false; // Fall back to GDI / software source
+        }
+
+        using (dxgi)
+        using (encoder)
+        {
             var interval = TimeSpan.FromMilliseconds(1000.0 / Math.Max(1, _preset.Fps));
             var sw = new Stopwatch();
+            int keyframeInterval = Math.Max(15, _preset.Fps * 2);
+            int framesSinceKey = keyframeInterval;
+            bool dirty = false;
 
+            while (!_stop && _session.IsActive)
+            {
+                sw.Restart();
+
+                if (dxgi.TryCapture(out bool accessLost))
+                {
+                    dirty = true;
+                }
+                else if (accessLost)
+                {
+                    // Desktop switched (UAC / resolution / fullscreen game): fall back to GDI loop for resilience.
+                    return false;
+                }
+
+                if (dirty && dxgi.Texture != null && _session.IsReadyForVideo)
+                {
+                    bool forceKey = framesSinceKey >= keyframeInterval;
+                    var packets = encoder.EncodeTexture(dxgi.Texture, dxgi.Width, dxgi.Height, forceKey);
+                    foreach (var pkt in packets)
+                    {
+                        _session.TrySendH264(pkt.IsKeyframe, pkt.Data);
+                        framesSinceKey = pkt.IsKeyframe ? 0 : framesSinceKey + 1;
+                    }
+                    dirty = false;
+                }
+
+                var remaining = interval - sw.Elapsed;
+                if (remaining > TimeSpan.Zero)
+                    Thread.Sleep(remaining);
+            }
+
+            return true;
+        }
+    }
+
+    private void RunSoftwareCaptureLoop()
+    {
+        using var source = _target.CreateSource();
+        byte[] latest = [];
+        int latestWidth = 0, latestHeight = 0, latestStride = 0;
+        bool dirty = false;
+        var interval = TimeSpan.FromMilliseconds(1000.0 / Math.Max(1, _preset.Fps));
+        var sw = new Stopwatch();
+
+        H264VideoEncoder? encoder = null;
+        int encSrcW = 0, encSrcH = 0;
+        bool h264Supported = true;
+        int keyframeInterval = Math.Max(15, _preset.Fps * 2);
+        int framesSinceKey = keyframeInterval;
+
+        try
+        {
             while (!_stop && _session.IsActive)
             {
                 sw.Restart();
@@ -57,7 +145,7 @@ public sealed class ScreenShareController : IAsyncDisposable
                 {
                     int bytes = source.PixelBytes;
                     var pixels = source.Pixels.AsSpan(0, bytes);
-                    // A static screen costs nothing: only changed pictures are encoded and sent.
+                    // A static screen costs nothing: only changed frames are encoded and sent.
                     if (source.Width != latestWidth || source.Height != latestHeight || !pixels.SequenceEqual(latest))
                     {
                         if (latest.Length != bytes)
@@ -72,9 +160,43 @@ public sealed class ScreenShareController : IAsyncDisposable
 
                 if (dirty && _session.IsReadyForVideo)
                 {
-                    byte[] jpeg = FrameEncoder.EncodeJpeg(latest, latestWidth, latestHeight, latestStride, _preset.MaxHeight, _preset.JpegQuality);
-                    if (_session.TrySendVideo(jpeg))
-                        dirty = false;
+                    if (h264Supported)
+                    {
+                        try
+                        {
+                            if (encoder == null || encSrcW != latestWidth || encSrcH != latestHeight)
+                            {
+                                encoder?.Dispose();
+                                var (outW, outH) = ComputeTargetSize(latestWidth, latestHeight, _preset.MaxHeight);
+                                encoder = new H264VideoEncoder(outW, outH, _preset.Fps, _preset.BitrateBps);
+                                encSrcW = latestWidth;
+                                encSrcH = latestHeight;
+                                framesSinceKey = keyframeInterval;
+                            }
+
+                            bool forceKey = framesSinceKey >= keyframeInterval;
+                            var packets = encoder.EncodeBgra(latest, latestWidth, latestHeight, latestStride, forceKey);
+                            foreach (var pkt in packets)
+                            {
+                                _session.TrySendH264(pkt.IsKeyframe, pkt.Data);
+                                framesSinceKey = pkt.IsKeyframe ? 0 : framesSinceKey + 1;
+                            }
+                            dirty = false;
+                        }
+                        catch
+                        {
+                            encoder?.Dispose();
+                            encoder = null;
+                            h264Supported = false;
+                        }
+                    }
+
+                    if (!h264Supported)
+                    {
+                        byte[] jpeg = FrameEncoder.EncodeJpeg(latest, latestWidth, latestHeight, latestStride, _preset.MaxHeight, _preset.JpegQuality);
+                        if (_session.TrySendVideo(jpeg))
+                            dirty = false;
+                    }
                 }
 
                 var remaining = interval - sw.Elapsed;
@@ -82,10 +204,22 @@ public sealed class ScreenShareController : IAsyncDisposable
                     Thread.Sleep(remaining);
             }
         }
-        catch (Exception ex)
+        finally
         {
-            _onError($"Трансляция остановлена: {ex.Message}");
+            encoder?.Dispose();
         }
+    }
+
+    internal static (int Width, int Height) ComputeTargetSize(int srcWidth, int srcHeight, int maxHeight)
+    {
+        if (srcHeight > maxHeight && maxHeight >= 16)
+        {
+            int outH = maxHeight & ~1;
+            int outW = ((int)Math.Round(srcWidth * ((double)outH / srcHeight))) & ~1;
+            return (Math.Max(16, outW), Math.Max(16, outH));
+        }
+
+        return (Math.Max(16, srcWidth & ~1), Math.Max(16, srcHeight & ~1));
     }
 
     public async ValueTask DisposeAsync()

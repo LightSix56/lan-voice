@@ -5,7 +5,7 @@ public sealed class VoiceActivityDetector
     private readonly int _hangoverFrames;
     private int _hangoverRemaining;
 
-    public VoiceActivityDetector(int thresholdPercent = 15, int hangoverFrames = 13)
+    public VoiceActivityDetector(int thresholdPercent = 15, int hangoverFrames = 20)
     {
         ThresholdPercent = Math.Clamp(thresholdPercent, 0, 100);
         _hangoverFrames = Math.Max(0, hangoverFrames);

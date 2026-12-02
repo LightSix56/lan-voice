@@ -257,7 +257,15 @@ public class MainWindowEndToEndTests
             byte[]? hostFrame = null;
             using (var watchCts = new CancellationTokenSource(TimeSpan.FromSeconds(15)))
             {
-                try { await petya.WatchStreamAsync(1, f => { hostFrame = f; watchCts.Cancel(); }, null, watchCts.Token); }
+                try
+                {
+                    await petya.WatchStreamAsync(
+                        1,
+                        f => { hostFrame = f; watchCts.Cancel(); },
+                        null,
+                        (_, f) => { hostFrame = f; watchCts.Cancel(); },
+                        watchCts.Token);
+                }
                 catch (OperationCanceledException) { }
             }
             Assert.NotNull(hostFrame);

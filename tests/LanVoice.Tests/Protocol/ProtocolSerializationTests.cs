@@ -108,4 +108,68 @@ public class ProtocolSerializationTests
         BinaryPrimitives.WriteUInt16LittleEndian(oversized.AsSpan(2), 2);
         Assert.False(VoicePacketCodec.TryParse(oversized, out _));
     }
+
+    [Fact]
+    public void MediaFrame_SupportsVideoH264AndKeyframes()
+    {
+        byte[] idrAu = [0x00, 0x00, 0x00, 0x01, 0x65, 0xAA, 0xBB];
+        byte[] pAu = [0x00, 0x00, 0x00, 0x01, 0x41, 0x11, 0x22];
+
+        byte[] wrappedIdr = MediaFrame.WrapH264(isKeyframe: true, idrAu);
+        byte[] wrappedP = MediaFrame.WrapH264(isKeyframe: false, pAu);
+
+        Assert.True(MediaFrame.TryGetKind(wrappedIdr, out var kindIdr));
+        Assert.Equal(MediaFrameKind.VideoH264, kindIdr);
+        Assert.True(MediaFrame.IsH264Keyframe(wrappedIdr));
+
+        Assert.True(MediaFrame.TryGetKind(wrappedP, out var kindP));
+        Assert.Equal(MediaFrameKind.VideoH264, kindP);
+        Assert.False(MediaFrame.IsH264Keyframe(wrappedP));
+
+        Assert.True(MediaFrame.TryUnwrapH264Payload(wrappedIdr.AsSpan(1), out bool isKey, out var au));
+        Assert.True(isKey);
+        Assert.Equal(idrAu, au.ToArray());
+    }
+
+    [Fact]
+    public async Task MediaQueue_PreservesH264OrderAndRecoversAtKeyframeWhenCongested()
+    {
+        var q = new MediaQueue();
+        Assert.True(q.Push(MediaFrame.WrapH264(true, [1])));
+        Assert.True(q.Push(MediaFrame.WrapH264(false, [2])));
+        Assert.True(q.Push(MediaFrame.WrapH264(false, [3])));
+
+        // Push many frames to trigger congestion (>64), then push a fresh keyframe
+        for (byte i = 4; i <= 75; i++)
+            q.Push(MediaFrame.WrapH264(false, [i]));
+        q.Push(MediaFrame.WrapH264(true, [99]));
+        q.Push(MediaFrame.WrapH264(false, [100]));
+        q.Complete();
+
+        var frames = new List<byte[]>();
+        await foreach (var f in q.ReadAllAsync())
+            frames.Add(f);
+
+        // Fresh keyframe must survive and not be preceded by broken partial tail after congestion reset
+        Assert.Contains(frames, f => MediaFrame.IsH264Keyframe(f) && f[^1] == 99);
+        Assert.Equal(100, frames[^1][^1]);
+    }
+
+    [Fact]
+    public async Task MediaQueue_SupportsFull60FrameH264GopWithoutCongestionDrop()
+    {
+        var q = new MediaQueue();
+        Assert.True(q.Push(MediaFrame.WrapH264(true, [1])));
+        for (byte i = 2; i <= 60; i++)
+            Assert.True(q.Push(MediaFrame.WrapH264(false, [i])));
+        q.Complete();
+
+        var frames = new List<byte[]>();
+        await foreach (var f in q.ReadAllAsync())
+            frames.Add(f);
+
+        Assert.Equal(60, frames.Count);
+        Assert.Equal(1, frames[0][^1]);
+        Assert.Equal(60, frames[^1][^1]);
+    }
 }

@@ -103,7 +103,7 @@ public sealed class ParticipantViewItem : INotifyPropertyChanged
         get => _volumePercent;
         set
         {
-            float clamped = Math.Clamp(value, 0f, 200f);
+            float clamped = Math.Clamp(value, 0f, 1000f);
             if (Math.Abs(_volumePercent - clamped) > 0.1f)
             {
                 _volumePercent = clamped;

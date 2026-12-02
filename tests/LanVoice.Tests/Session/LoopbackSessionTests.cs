@@ -252,4 +252,90 @@ public class LoopbackSessionTests
             await Task.WhenAll(captureTask, playbackTask).WaitAsync(TimeSpan.FromSeconds(3));
         }
     }
+
+    private static int FindFreeTcpUdpPort()
+    {
+        for (int p = 31000; p < 48000; p++)
+        {
+            try
+            {
+                using var l = new System.Net.Sockets.TcpListener(IPAddress.Loopback, p);
+                l.Start();
+                using var u = new System.Net.Sockets.UdpClient(new IPEndPoint(IPAddress.Loopback, p));
+                return p;
+            }
+            catch (System.Net.Sockets.SocketException) { }
+        }
+        return 0;
+    }
+
+    [Fact]
+    public async Task SetPeerVolume_AllowsUpTo10xGain()
+    {
+        await using var server = new RoomServer(IPAddress.Loopback, port: FindFreeTcpUdpPort());
+        await server.StartAsync();
+
+        await using var hostClient = new VoiceClient();
+        await hostClient.ConnectLocalAsync(server, "HostUser");
+
+        await using var remoteClient = new VoiceClient();
+        await remoteClient.ConnectRemoteAsync(IPAddress.Loopback, IPAddress.Loopback, server.BoundPort, "FriendUser");
+
+        var deadline = DateTime.UtcNow.AddSeconds(2);
+        while (DateTime.UtcNow < deadline && hostClient.GetParticipants().Count < 2)
+            await Task.Delay(20);
+
+        ushort friendId = hostClient.GetParticipants().Single(p => p.Nickname == "FriendUser").PeerId;
+        hostClient.SetPeerVolume(friendId, 10.0f);
+        Assert.Equal(10.0f, hostClient.GetParticipants().Single(p => p.PeerId == friendId).Volume);
+
+        hostClient.SetPeerVolume(friendId, 15.0f);
+        Assert.Equal(10.0f, hostClient.GetParticipants().Single(p => p.PeerId == friendId).Volume);
+    }
+
+    [Fact]
+    public async Task VadPreRoll_TransmitsQuietFramesImmediatelyBeforeSpeechOnset()
+    {
+        await using var server = new RoomServer(IPAddress.Loopback, port: FindFreeTcpUdpPort());
+        await server.StartAsync();
+
+        await using var hostClient = new VoiceClient { VadThresholdPercent = 50 };
+        await hostClient.ConnectLocalAsync(server, "HostUser");
+
+        await using var remoteClient = new VoiceClient { VadThresholdPercent = 50 };
+        await remoteClient.ConnectRemoteAsync(IPAddress.Loopback, IPAddress.Loopback, server.BoundPort, "FriendUser");
+
+        var deadline = DateTime.UtcNow.AddSeconds(2);
+        while (DateTime.UtcNow < deadline && remoteClient.GetParticipants().Count < 2)
+            await Task.Delay(20);
+
+        // Two quiet frames below VAD threshold (~20% < 50%), followed by one loud frame above threshold.
+        // With 2-frame pre-roll, 3 packets are transmitted (reaching remote's 3-frame prebuffer).
+        // Without pre-roll, only 1 packet is transmitted so remote stays in Buffering (all silence).
+        float[] quietLeadIn = new float[AudioConstants.FrameSamples];
+        float[] loudOnset = new float[AudioConstants.FrameSamples];
+        for (int i = 0; i < AudioConstants.FrameSamples; i++)
+        {
+            quietLeadIn[i] = 0.02f * MathF.Sin(2f * MathF.PI * 440f * i / AudioConstants.SampleRate);
+            loudOnset[i] = 0.45f * MathF.Sin(2f * MathF.PI * 440f * i / AudioConstants.SampleRate);
+        }
+
+        hostClient.SubmitCaptureFrame(quietLeadIn);
+        hostClient.SubmitCaptureFrame(quietLeadIn);
+        hostClient.SubmitCaptureFrame(loudOnset);
+
+        await Task.Delay(120);
+
+        double maxRms = 0;
+        float[] output = new float[AudioConstants.FrameSamples];
+        for (int i = 0; i < 6; i++)
+        {
+            remoteClient.ReadMixedOutputFrame(output);
+            double rms = Math.Sqrt(output.Average(s => (double)s * s));
+            if (rms > maxRms)
+                maxRms = rms;
+        }
+
+        Assert.True(maxRms > 0.1, $"Expected pre-roll + onset to reach remote playback, maxRms={maxRms}");
+    }
 }

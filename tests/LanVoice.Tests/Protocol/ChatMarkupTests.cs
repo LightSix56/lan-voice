@@ -51,8 +51,12 @@ public class ChatMarkupTests
     {
         Assert.True(ChatMarkup.Mentions("эй @даня глянь", "Даня"));
         Assert.True(ChatMarkup.Mentions("@все сбор", "Даня"));
+        Assert.True(ChatMarkup.Mentions("@everyone!", "Даня"));
         Assert.False(ChatMarkup.Mentions("эй @данила", "Даня"));
         Assert.False(ChatMarkup.Mentions("`@Даня` в коде", "Даня"));
+        Assert.False(ChatMarkup.Mentions("это бывает @всегда так", "Даня"));
+        Assert.False(ChatMarkup.Mentions("@everyone123 привет", "Даня"));
+        Assert.False(ChatMarkup.Mentions("`@все` в коде", "Даня"));
     }
 
     [Fact]

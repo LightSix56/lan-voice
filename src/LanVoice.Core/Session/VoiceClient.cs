@@ -32,7 +32,7 @@ public sealed partial class VoiceClient : IAsyncDisposable
         public int StreamViewers { get; set; }
         public float Volume { get; set; } = 1.0f;
         public long LastVoiceTickMs { get; set; } = -1;
-        public JitterBuffer Jitter { get; } = new(prebufferFrames: 2, maxFrames: 8);
+        public JitterBuffer Jitter { get; } = new();
         public OpusCodec Decoder { get; } = new();
         public float[] ScratchFrame { get; } = new float[AudioConstants.FrameSamples];
 
@@ -77,13 +77,21 @@ public sealed partial class VoiceClient : IAsyncDisposable
         }
     }
 
+    private const int VadPreRollFrames = 2;
+
     private readonly ConcurrentDictionary<ushort, RemotePeerAudioState> _remotePeers = new();
-    private readonly VoiceActivityDetector _vad = new(thresholdPercent: 15, hangoverFrames: 13);
+    private readonly VoiceActivityDetector _vad = new(thresholdPercent: 15, hangoverFrames: 20);
     private readonly OpusCodec _encoder = new();
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     private readonly object _encodeLock = new();
+    private readonly object _mixLock = new();
     private readonly object _disconnectSync = new();
     private readonly SemaphoreSlim _tcpWriteLock = new(1, 1);
+    private readonly List<MixerInput> _mixInputs = new(16);
+    private readonly float[][] _vadPreRoll = [new float[AudioConstants.FrameSamples], new float[AudioConstants.FrameSamples]];
+    private int _vadPreRollCount;
+    private int _vadPreRollWrite;
+    private bool _wasVadActive;
 
     private ILocalServerBridge? _localBridge;
     private TcpClient? _tcp;
@@ -190,6 +198,11 @@ public sealed partial class VoiceClient : IAsyncDisposable
         RoomId = result.RoomId;
         SyncPeerList(result.Peers);
         _isConnected = true;
+        if (result.ChatHistory != null)
+        {
+            foreach (var chat in result.ChatHistory)
+                OnLocalControlReceived(ControlMessage.CreateChatMessage(chat));
+        }
         if (_isMuted)
             server.SendLocalControl(ControlMessage.CreateMuteState(true));
         ParticipantsChanged?.Invoke();
@@ -217,8 +230,10 @@ public sealed partial class VoiceClient : IAsyncDisposable
         _isLocalStreaming = false;
         lock (_seenChatIds) _seenChatIds.Clear();
 
-        var tcp = new TcpClient(new IPEndPoint(bindAddress, 0)) { NoDelay = true };
-        var udp = new UdpClient(new IPEndPoint(bindAddress, 0));
+        var tcp = BindTcpClient(bindAddress);
+        tcp.NoDelay = true;
+        var udp = BindUdpClient(bindAddress);
+        ConfigureVoiceUdpSocket(udp);
         if (OperatingSystem.IsWindows())
         {
             try { udp.Client.IOControl((IOControlCode)(-1744830452), [0, 0, 0, 0], null); }
@@ -308,7 +323,7 @@ public sealed partial class VoiceClient : IAsyncDisposable
     public void SetPeerVolume(ushort peerId, float volume)
     {
         if (_remotePeers.TryGetValue(peerId, out var state))
-            state.Volume = Math.Clamp(volume, 0f, 2f);
+            state.Volume = Math.Clamp(volume, 0f, 10f);
     }
 
     public IReadOnlyList<ParticipantSnapshot> GetParticipants()
@@ -356,28 +371,75 @@ public sealed partial class VoiceClient : IAsyncDisposable
 
         if (!_isConnected || _isMuted)
         {
+            lock (_encodeLock)
+            {
+                _vadPreRollCount = 0;
+                _wasVadActive = false;
+            }
             _isLocalSpeaking = false;
             return;
         }
 
-        bool active;
         if (_pushToTalkEnabled)
         {
-            active = _pushToTalkPressed;
-            if (!active && Volatile.Read(ref _pttTailFrames) > 0)
+            bool pttActive = _pushToTalkPressed;
+            if (!pttActive && Volatile.Read(ref _pttTailFrames) > 0)
             {
                 Interlocked.Decrement(ref _pttTailFrames);
-                active = true;
+                pttActive = true;
             }
-        }
-        else
-        {
-            active = _vad.ProcessFrame(mono48kSamples);
-        }
-        _isLocalSpeaking = active;
-        if (!active)
-            return;
+            _isLocalSpeaking = pttActive;
+            if (!pttActive)
+                return;
 
+            EncodeAndSendFrame(mono48kSamples);
+            return;
+        }
+
+        bool active = _vad.ProcessFrame(mono48kSamples);
+        _isLocalSpeaking = active;
+
+        if (!active)
+        {
+            lock (_encodeLock)
+            {
+                mono48kSamples.CopyTo(_vadPreRoll[_vadPreRollWrite]);
+                _vadPreRollWrite = (_vadPreRollWrite + 1) % VadPreRollFrames;
+                if (_vadPreRollCount < VadPreRollFrames)
+                    _vadPreRollCount++;
+                _wasVadActive = false;
+            }
+            return;
+        }
+
+        // Flush up to 2 pre-roll frames on speech onset so soft initial syllables are not clipped.
+        int preRollToFlush = 0;
+        Span<float> pre0 = stackalloc float[AudioConstants.FrameSamples];
+        Span<float> pre1 = stackalloc float[AudioConstants.FrameSamples];
+        lock (_encodeLock)
+        {
+            if (!_wasVadActive && _vadPreRollCount > 0)
+            {
+                preRollToFlush = _vadPreRollCount;
+                int oldest = (_vadPreRollWrite - _vadPreRollCount + VadPreRollFrames) % VadPreRollFrames;
+                _vadPreRoll[oldest].AsSpan().CopyTo(pre0);
+                if (preRollToFlush > 1)
+                    _vadPreRoll[(oldest + 1) % VadPreRollFrames].AsSpan().CopyTo(pre1);
+                _vadPreRollCount = 0;
+            }
+            _wasVadActive = true;
+        }
+
+        if (preRollToFlush >= 1)
+            EncodeAndSendFrame(pre0);
+        if (preRollToFlush >= 2)
+            EncodeAndSendFrame(pre1);
+
+        EncodeAndSendFrame(mono48kSamples);
+    }
+
+    private void EncodeAndSendFrame(ReadOnlySpan<float> mono48kSamples)
+    {
         Span<byte> opusBuf = stackalloc byte[AudioConstants.MaxOpusPayloadBytes];
         int encodedLen;
         uint seq;
@@ -407,30 +469,33 @@ public sealed partial class VoiceClient : IAsyncDisposable
             return;
         }
 
-        var activeInputs = new List<MixerInput>(_remotePeers.Count);
-        foreach (var peer in _remotePeers.Values)
+        lock (_mixLock)
         {
-            var pop = peer.Jitter.PopNext();
-            switch (pop.Status)
+            _mixInputs.Clear();
+            foreach (var peer in _remotePeers.Values)
             {
-                case JitterPopStatus.Frame when pop.Payload != null:
-                    if (peer.DecodeFrame(pop.Payload))
-                        activeInputs.Add(new MixerInput(peer.ScratchFrame, peer.Volume));
-                    break;
+                var pop = peer.Jitter.PopNext();
+                switch (pop.Status)
+                {
+                    case JitterPopStatus.Frame when pop.Payload != null:
+                        if (peer.DecodeFrame(pop.Payload))
+                            _mixInputs.Add(new MixerInput(peer.ScratchFrame, peer.Volume));
+                        break;
 
-                case JitterPopStatus.MissingWithFec when pop.NextPayloadForFec != null:
-                    if (peer.DecodeFecFrame(pop.NextPayloadForFec))
-                        activeInputs.Add(new MixerInput(peer.ScratchFrame, peer.Volume));
-                    break;
+                    case JitterPopStatus.MissingWithFec when pop.NextPayloadForFec != null:
+                        if (peer.DecodeFecFrame(pop.NextPayloadForFec))
+                            _mixInputs.Add(new MixerInput(peer.ScratchFrame, peer.Volume));
+                        break;
 
-                case JitterPopStatus.Missing:
-                    if (peer.DecodePlcFrame())
-                        activeInputs.Add(new MixerInput(peer.ScratchFrame, peer.Volume));
-                    break;
+                    case JitterPopStatus.Missing:
+                        if (peer.DecodePlcFrame())
+                            _mixInputs.Add(new MixerInput(peer.ScratchFrame, peer.Volume));
+                        break;
+                }
             }
-        }
 
-        AudioMixer.MixInto(mono48kSamples, activeInputs);
+            AudioMixer.MixInto(mono48kSamples, _mixInputs);
+        }
     }
 
     private void SendVoiceFrame(uint seq, uint ts, ReadOnlySpan<byte> opusPayload)
@@ -449,12 +514,7 @@ public sealed partial class VoiceClient : IAsyncDisposable
 
         byte[] datagram = new byte[AudioConstants.VoiceHeaderBytes + opusPayload.Length];
         VoicePacketCodec.Write(datagram, LocalPeerId, _sessionToken, seq, ts, opusPayload);
-        try
-        {
-            _ = _udp.SendAsync(datagram, datagram.Length, _remoteUdpEndPoint);
-        }
-        catch (ObjectDisposedException) { }
-        catch (SocketException) { }
+        _ = SendUdpDatagramAsync(_udp, datagram, datagram.Length, _remoteUdpEndPoint);
     }
 
     private void SendUdpKeepalive()
@@ -465,9 +525,14 @@ public sealed partial class VoiceClient : IAsyncDisposable
         _lastUdpSentMs = _clock.ElapsedMilliseconds;
         byte[] datagram = new byte[AudioConstants.VoiceHeaderBytes];
         VoicePacketCodec.Write(datagram, LocalPeerId, _sessionToken, 0, 0, ReadOnlySpan<byte>.Empty);
+        _ = SendUdpDatagramAsync(_udp, datagram, datagram.Length, _remoteUdpEndPoint);
+    }
+
+    private static async Task SendUdpDatagramAsync(UdpClient udp, byte[] datagram, int length, IPEndPoint ep)
+    {
         try
         {
-            _ = _udp.SendAsync(datagram, datagram.Length, _remoteUdpEndPoint);
+            await udp.SendAsync(datagram, length, ep).ConfigureAwait(false);
         }
         catch (ObjectDisposedException) { }
         catch (SocketException) { }
@@ -759,6 +824,54 @@ public sealed partial class VoiceClient : IAsyncDisposable
         ParticipantsChanged?.Invoke();
         if (!string.IsNullOrEmpty(notifyReason))
             Disconnected?.Invoke(notifyReason);
+    }
+
+    internal static TcpClient BindTcpClient(IPAddress bindAddress)
+    {
+        try
+        {
+            return new TcpClient(new IPEndPoint(bindAddress, 0));
+        }
+        catch (SocketException)
+        {
+            int start = 30000 + Random.Shared.Next(0, 10000);
+            for (int i = 0; i < 200; i++)
+            {
+                int port = 30000 + ((start - 30000 + i) % 18000);
+                try { return new TcpClient(new IPEndPoint(bindAddress, port)); }
+                catch (SocketException) { }
+            }
+            throw;
+        }
+    }
+
+    private static UdpClient BindUdpClient(IPAddress bindAddress)
+    {
+        try
+        {
+            return new UdpClient(new IPEndPoint(bindAddress, 0));
+        }
+        catch (SocketException)
+        {
+            int start = 30000 + Random.Shared.Next(0, 10000);
+            for (int i = 0; i < 200; i++)
+            {
+                int port = 30000 + ((start - 30000 + i) % 18000);
+                try { return new UdpClient(new IPEndPoint(bindAddress, port)); }
+                catch (SocketException) { }
+            }
+            throw;
+        }
+    }
+
+    private static void ConfigureVoiceUdpSocket(UdpClient udp)
+    {
+        try
+        {
+            udp.Client.ReceiveBufferSize = 256 * 1024;
+            udp.Client.SendBufferSize = 256 * 1024;
+        }
+        catch { }
     }
 
     private void EnsureDisconnected()

@@ -70,10 +70,8 @@ public static partial class ChatMarkup
     {
         if (string.IsNullOrEmpty(text))
             return false;
-        if (text.Contains("@everyone", StringComparison.OrdinalIgnoreCase) || text.Contains("@все", StringComparison.OrdinalIgnoreCase))
-            return true;
-        return !string.IsNullOrWhiteSpace(nickname) && Parse(text, [nickname]).Any(s =>
-            s.Kind == MarkupKind.Mention && string.Equals(s.Text, "@" + nickname, StringComparison.OrdinalIgnoreCase));
+        IEnumerable<string>? names = string.IsNullOrWhiteSpace(nickname) ? null : [nickname];
+        return Parse(text, names).Any(s => s.Kind == MarkupKind.Mention);
     }
 
     /// <summary>Plain text without markup characters (for reply previews and notifications).</summary>

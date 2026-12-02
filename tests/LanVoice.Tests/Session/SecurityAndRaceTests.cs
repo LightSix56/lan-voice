@@ -247,4 +247,44 @@ public class SecurityAndRaceTests
         string result = RoomServer.NormalizeNickname(new string('x', 500), "Гость");
         Assert.Equal(RoomServer.MaxNicknameLength, result.Length);
     }
+
+    [Fact]
+    public async Task SlowPeer_DoesNotBlockBroadcastToOtherPeers_OrGetKickedDuringHandshake()
+    {
+        await using var server = new RoomServer(IPAddress.Loopback, port: 0);
+        await server.StartAsync();
+        await using var host = new VoiceClient();
+        await host.ConnectLocalAsync(server, "Host");
+
+        // Seed some chat history so JoinAccepted + history has multiple frames to drain
+        for (int i = 0; i < 10; i++)
+            await host.SendChatAsync($"msg {i}");
+
+        await using var fastClient = new VoiceClient();
+        await fastClient.ConnectRemoteAsync(IPAddress.Loopback, IPAddress.Loopback, server.BoundPort, "Fast");
+
+        // Slow peer connects and sends JoinRequest, then delays reading from its TCP socket for 2.5s
+        // (longer than the old 2s ControlWriteTimeout lock wait!)
+        using var slowTcp = new TcpClient();
+        await slowTcp.ConnectAsync(IPAddress.Loopback, server.BoundPort);
+        var slowStream = slowTcp.GetStream();
+        await ControlFraming.WriteAsync(slowStream, ControlMessage.CreateJoinRequest("Slow"), default);
+
+        // Concurrently broadcast chat messages while slow peer hasn't drained yet
+        var receivedByFast = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        fastClient.ChatMessageReceived += m => { if (m.Text != null) receivedByFast.Enqueue(m.Text); };
+        await Task.Delay(100);
+        await host.SendChatAsync("fast-check");
+
+        // Fast peer must receive "fast-check" immediately without waiting for slow peer
+        var deadline = DateTime.UtcNow.AddSeconds(1);
+        while (DateTime.UtcNow < deadline && !receivedByFast.Contains("fast-check"))
+            await Task.Delay(20);
+        Assert.Contains("fast-check", receivedByFast);
+
+        // Slow peer must still receive JoinAccepted cleanly (not kicked!)
+        var firstReply = await ControlFraming.ReadAsync(slowStream, default);
+        Assert.NotNull(firstReply);
+        Assert.Equal(ControlMessageType.JoinAccepted, firstReply!.Type);
+    }
 }

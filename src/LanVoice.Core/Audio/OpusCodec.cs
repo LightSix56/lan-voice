@@ -17,7 +17,7 @@ public sealed class OpusCodec : IDisposable
         _encoder.Bitrate = bitrate;
         _encoder.UseVBR = true;
         _encoder.UseInbandFEC = true;
-        _encoder.PacketLossPercent = 5;
+        _encoder.PacketLossPercent = 10;
         _encoder.SignalType = OpusSignal.OPUS_SIGNAL_VOICE;
         _encoder.Complexity = 5;
 

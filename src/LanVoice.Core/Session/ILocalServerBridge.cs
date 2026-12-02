@@ -2,7 +2,12 @@ using LanVoice.Core.Protocol;
 
 namespace LanVoice.Core.Session;
 
-public sealed record LocalJoinResult(ushort PeerId, uint SessionToken, List<PeerInfo> Peers, string RoomId = "");
+public sealed record LocalJoinResult(
+    ushort PeerId,
+    uint SessionToken,
+    List<PeerInfo> Peers,
+    string RoomId = "",
+    IReadOnlyList<ChatMessageInfo>? ChatHistory = null);
 
 public interface ILocalStreamPublisher : IDisposable
 {

@@ -341,6 +341,69 @@ public sealed class ChatV3SessionTests : IAsyncLifetime
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => w1);
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => w2);
     }
+
+    [Fact]
+    public async Task ScreenShareH264_LateViewerReceivesKeyframeAndCurrentGopCleanly()
+    {
+        var streamer = await JoinAsync("Стример");
+        var lateViewer = await JoinAsync("ПозднийЗритель");
+
+        await using var share = await streamer.StartScreenShareAsync(CancellationToken.None);
+        await WaitUntil(() => lateViewer.GetParticipants().Single(p => p.PeerId == streamer.LocalPeerId).IsStreaming);
+
+        Assert.True(share.TrySendH264(true, [0x65, 0x01]));
+        Assert.True(share.TrySendH264(false, [0x41, 0x02]));
+        Assert.True(share.TrySendH264(false, [0x41, 0x03]));
+        await Task.Delay(100);
+
+        var received = new ConcurrentQueue<(bool IsKey, byte[] Au)>();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var watch = lateViewer.WatchStreamAsync(
+            streamer.LocalPeerId,
+            _ => { },
+            null,
+            (isKey, au) => received.Enqueue((isKey, au)),
+            cts.Token);
+
+        await WaitUntil(() => received.Count >= 3);
+        var list = received.ToArray();
+        Assert.True(list[0].IsKey);
+        Assert.Equal(new byte[] { 0x65, 0x01 }, list[0].Au);
+        Assert.False(list[1].IsKey);
+        Assert.Equal(new byte[] { 0x41, 0x03 }, list[2].Au);
+
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => watch);
+    }
+
+    [Fact]
+    public async Task ConnectLocalAsync_ReplaysChatHistoryAfterClientStateIsInitialized()
+    {
+        await _host.SendChatAsync("история до переподключения");
+        await Task.Delay(50);
+
+        await _host.DisposeAsync();
+
+        await using var host2 = new VoiceClient();
+        bool sawConnectedInHandler = false;
+        ushort peerIdInHandler = 0;
+        string roomIdInHandler = "";
+        int historySeen = 0;
+
+        host2.ChatMessageReceived += msg =>
+        {
+            historySeen++;
+            sawConnectedInHandler = host2.IsConnected;
+            peerIdInHandler = host2.LocalPeerId;
+            roomIdInHandler = host2.RoomId;
+        };
+
+        await host2.ConnectLocalAsync(_server, "Хост2");
+        Assert.Equal(1, historySeen);
+        Assert.True(sawConnectedInHandler, "VoiceClient.IsConnected must already be true when chat history is replayed");
+        Assert.Equal((ushort)1, peerIdInHandler);
+        Assert.Equal(_server.RoomId, roomIdInHandler);
+    }
 }
 
 public class RoomIdentityTests

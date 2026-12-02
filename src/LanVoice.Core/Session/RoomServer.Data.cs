@@ -22,8 +22,10 @@ public sealed partial class RoomServer
     {
         private readonly ConcurrentDictionary<long, MediaQueue> _subscribers = new();
         private readonly Action<int> _onViewersChanged;
+        private readonly object _videoCacheSync = new();
+        private readonly List<byte[]> _h264Gop = new();
         private long _nextSubscriberId;
-        private volatile byte[]? _lastVideo;
+        private byte[]? _lastVideo;
         private volatile bool _ended;
 
         public StreamRelay(Action<int> onViewersChanged) => _onViewersChanged = onViewersChanged;
@@ -38,25 +40,64 @@ public sealed partial class RoomServer
         {
             if (!MediaFrame.TryGetKind(frame, out var kind))
                 return;
-            if (kind == MediaFrameKind.Video)
-                _lastVideo = frame;
-            foreach (var q in _subscribers.Values)
-                q.Push(frame);
+
+            lock (_videoCacheSync)
+            {
+                if (kind == MediaFrameKind.Video)
+                {
+                    _lastVideo = frame;
+                    _h264Gop.Clear();
+                }
+                else if (kind == MediaFrameKind.VideoH264)
+                {
+                    _lastVideo = null;
+                    if (MediaFrame.IsH264Keyframe(frame))
+                    {
+                        _h264Gop.Clear();
+                        _h264Gop.Add(frame);
+                    }
+                    else if (_h264Gop.Count > 0 && _h264Gop.Count < 60)
+                    {
+                        _h264Gop.Add(frame);
+                    }
+                }
+
+                foreach (var q in _subscribers.Values)
+                    q.Push(frame);
+            }
         }
 
         public (long Id, MediaQueue Queue) Subscribe()
         {
             var queue = new MediaQueue();
             long id = Interlocked.Increment(ref _nextSubscriberId);
-            _subscribers[id] = queue;
+            int viewerCount;
+            bool ended;
 
-            // A new viewer immediately sees the current picture, even if the screen is static.
-            if (_lastVideo is { } last)
-                queue.Push(last);
-            if (_ended)
+            // Register subscriber and replay cached GOP atomically with Publish() so live frames cannot interleave.
+            lock (_videoCacheSync)
+            {
+                ended = _ended;
+                if (!ended)
+                    _subscribers[id] = queue;
+
+                if (_h264Gop.Count > 0)
+                {
+                    foreach (var f in _h264Gop)
+                        queue.Push(f);
+                }
+                else if (_lastVideo is { } last)
+                {
+                    queue.Push(last);
+                }
+
+                viewerCount = _subscribers.Count;
+            }
+
+            if (ended)
                 queue.Complete();
             else
-                _onViewersChanged(_subscribers.Count);
+                _onViewersChanged(viewerCount);
             return (id, queue);
         }
 

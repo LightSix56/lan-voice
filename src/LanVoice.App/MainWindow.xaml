@@ -179,9 +179,9 @@
                     <Grid Grid.Row="1" Grid.ColumnSpan="3" Margin="40,4,0,0" Visibility="{Binding CanAdjustVolume, Converter={StaticResource BoolToVis}}">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="42"/>
+                            <ColumnDefinition Width="48"/>
                         </Grid.ColumnDefinitions>
-                        <Slider Minimum="0" Maximum="200" Value="{Binding VolumePercent}" VerticalAlignment="Center" ToolTip="Громкость участника для вас"/>
+                        <Slider Minimum="0" Maximum="1000" Value="{Binding VolumePercent}" VerticalAlignment="Center" ToolTip="Громкость участника для вас"/>
                         <TextBlock Grid.Column="1" Text="{Binding VolumeLabel}" FontSize="11" Foreground="#D1D5DB"
                                    HorizontalAlignment="Right" VerticalAlignment="Center"/>
                     </Grid>

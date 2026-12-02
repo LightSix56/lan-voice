@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
+using System.Threading.Channels;
 using LanVoice.Core.Audio;
 using LanVoice.Core.Protocol;
 
@@ -15,7 +16,8 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
     public const int MaxChatTextLength = ChatStore.MaxTextLength;
     public const int ChatHistorySize = 100;
     private const int MaxPendingHandshakes = 16;
-    private static readonly TimeSpan ControlWriteTimeout = TimeSpan.FromSeconds(2);
+    private const int ControlQueueCapacity = 512;
+    private static readonly TimeSpan ControlWriteTimeout = TimeSpan.FromSeconds(10);
 
     private sealed class ConnectedPeer
     {
@@ -29,7 +31,8 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
         public DateTime LastTypingUtc { get; set; } = DateTime.MinValue;
         public TcpClient? Tcp { get; init; }
         public NetworkStream? Stream { get; init; }
-        public SemaphoreSlim WriteLock { get; } = new(1, 1);
+        public Channel<ControlMessage>? Outbound { get; init; }
+        public Task? WriterTask { get; set; }
         public IPEndPoint? UdpEndPoint { get; set; }
         public DateTime LastSeenUtc { get; set; } = DateTime.UtcNow;
         public Action<ControlMessage>? LocalControlSink { get; init; }
@@ -75,21 +78,35 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
 
         ct.ThrowIfCancellationRequested();
 
-        _tcpListener = new TcpListener(_bindAddress, _requestedPort);
-        _tcpListener.Start();
-        BoundPort = ((IPEndPoint)_tcpListener.LocalEndpoint).Port;
+        if (_requestedPort == 0)
+        {
+            StartOnAnyFreePort();
+        }
+        else
+        {
+            _tcpListener = new TcpListener(_bindAddress, _requestedPort);
+            _tcpListener.Start();
+            BoundPort = ((IPEndPoint)_tcpListener.LocalEndpoint).Port;
 
+            try
+            {
+                _udpClient = new UdpClient(new IPEndPoint(_bindAddress, BoundPort));
+            }
+            catch
+            {
+                _tcpListener.Stop();
+                _tcpListener = null;
+                throw;
+            }
+        }
+
+        DisableUdpConnReset(_udpClient!.Client);
         try
         {
-            _udpClient = new UdpClient(new IPEndPoint(_bindAddress, BoundPort));
-            DisableUdpConnReset(_udpClient.Client);
+            _udpClient.Client.ReceiveBufferSize = 256 * 1024;
+            _udpClient.Client.SendBufferSize = 256 * 1024;
         }
-        catch
-        {
-            _tcpListener.Stop();
-            _tcpListener = null;
-            throw;
-        }
+        catch { }
 
         _cts = new CancellationTokenSource();
         var token = _cts.Token;
@@ -97,6 +114,47 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
         _udpReceiveLoop = Task.Run(() => UdpReceiveLoopAsync(token), token);
         _watchdogLoop = Task.Run(() => WatchdogLoopAsync(token), token);
         return Task.CompletedTask;
+    }
+
+    private void StartOnAnyFreePort()
+    {
+        var tcp = new TcpListener(_bindAddress, 0);
+        tcp.Start();
+        int port = ((IPEndPoint)tcp.LocalEndpoint).Port;
+        try
+        {
+            _udpClient = new UdpClient(new IPEndPoint(_bindAddress, port));
+            _tcpListener = tcp;
+            BoundPort = port;
+            return;
+        }
+        catch (SocketException)
+        {
+            tcp.Stop();
+        }
+
+        // Fallback outside the OS dynamic range if ephemeral UDP ports are exhausted/excluded.
+        int start = 30000 + Random.Shared.Next(0, 10000);
+        for (int i = 0; i < 200; i++)
+        {
+            int candidate = 30000 + ((start - 30000 + i) % 18000);
+            TcpListener? candidateTcp = null;
+            try
+            {
+                candidateTcp = new TcpListener(_bindAddress, candidate);
+                candidateTcp.Start();
+                _udpClient = new UdpClient(new IPEndPoint(_bindAddress, candidate));
+                _tcpListener = candidateTcp;
+                BoundPort = candidate;
+                return;
+            }
+            catch (SocketException)
+            {
+                try { candidateTcp?.Stop(); } catch { }
+            }
+        }
+
+        throw new SocketException((int)SocketError.NoBufferSpaceAvailable);
     }
 
     public LocalJoinResult JoinLocal(string nickname, Action<ControlMessage> onControlMessage, Action<VoicePacket> onVoicePacket)
@@ -114,9 +172,7 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
 
         _peers[1] = hostPeer;
         var list = _peers.Values.Select(p => p.ToPeerInfo()).ToList();
-        foreach (var chat in SnapshotChatHistory())
-            onControlMessage(ControlMessage.CreateChatMessage(chat));
-        return new LocalJoinResult(1, sessionToken, list, RoomId);
+        return new LocalJoinResult(1, sessionToken, list, RoomId, SnapshotChatHistory().ToList());
     }
 
     public void SendLocalControl(ControlMessage message)
@@ -220,13 +276,18 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
                 return;
             }
 
-            // The peer is registered with its write lock already held, so no broadcast
-            // (PeerJoined / PeerMuteChanged / PeerLeft / ChatMessage) can reach it before JoinAccepted.
+            // Register the peer with JoinAccepted + history queued into its outbound channel first,
+            // so no broadcast can overtake JoinAccepted and slow handshakes never stall other peers.
             lock (_idLock)
             {
                 if (_peers.Count < MaxPeers)
                 {
                     ushort newId = AllocatePeerIdLocked();
+                    var outbound = Channel.CreateBounded<ControlMessage>(new BoundedChannelOptions(ControlQueueCapacity)
+                    {
+                        FullMode = BoundedChannelFullMode.Wait,
+                        SingleReader = true
+                    });
                     peer = new ConnectedPeer
                     {
                         PeerId = newId,
@@ -234,10 +295,20 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
                         Nickname = NormalizeNickname(first.Nickname, $"Участник {newId}"),
                         IsHost = false,
                         Tcp = tcp,
-                        Stream = stream
+                        Stream = stream,
+                        Outbound = outbound
                     };
-                    peer.WriteLock.Wait();
+                    var allPeers = _peers.Values
+                        .Append(peer)
+                        .OrderBy(p => p.PeerId)
+                        .Select(p => p.ToPeerInfo())
+                        .ToList();
+                    outbound.Writer.TryWrite(ControlMessage.CreateJoinAccepted(peer.PeerId, peer.SessionToken, allPeers, RoomId));
+                    foreach (var chat in SnapshotChatHistory())
+                        outbound.Writer.TryWrite(ControlMessage.CreateChatMessage(chat));
+
                     _peers[newId] = peer;
+                    peer.WriterTask = Task.Run(() => PeerWriteLoopAsync(peer, ct), ct);
                 }
             }
 
@@ -245,25 +316,6 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
             {
                 await TrySendRejected(stream, $"Комната заполнена (максимум {MaxPeers} участников).", ct);
                 return;
-            }
-
-            try
-            {
-                var allPeers = _peers.Values.OrderBy(p => p.PeerId).Select(p => p.ToPeerInfo()).ToList();
-                using var writeTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                writeTimeout.CancelAfter(TimeSpan.FromSeconds(10));
-                await ControlFraming.WriteAsync(
-                    stream,
-                    ControlMessage.CreateJoinAccepted(peer.PeerId, peer.SessionToken, allPeers, RoomId),
-                    writeTimeout.Token).ConfigureAwait(false);
-
-                // Chat history; a message posted concurrently may arrive twice — clients dedupe by MessageId.
-                foreach (var chat in SnapshotChatHistory())
-                    await ControlFraming.WriteAsync(stream, ControlMessage.CreateChatMessage(chat), writeTimeout.Token).ConfigureAwait(false);
-            }
-            finally
-            {
-                peer.WriteLock.Release();
             }
 
             await BroadcastControlAsync(ControlMessage.CreatePeerJoined(peer.ToPeerInfo()), excludePeerId: peer.PeerId).ConfigureAwait(false);
@@ -307,7 +359,14 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
                 Interlocked.Decrement(ref _pendingHandshakes);
 
             if (peer != null)
+            {
                 await RemovePeerAsync(peer.PeerId).ConfigureAwait(false);
+                if (peer.WriterTask != null)
+                {
+                    try { await peer.WriterTask.ConfigureAwait(false); }
+                    catch { }
+                }
+            }
 
             tcp.Dispose();
         }
@@ -318,6 +377,7 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
         if (!_peers.TryRemove(peerId, out var removed))
             return;
 
+        removed.Outbound?.Writer.TryComplete();
         removed.Tcp?.Dispose();
         foreach (var data in removed.DataConnections.Keys)
             data.Dispose();
@@ -425,14 +485,19 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
             }
             else if (target.UdpEndPoint is IPEndPoint ep && _udpClient != null)
             {
-                try
-                {
-                    _ = _udpClient.SendAsync(rawDatagram, rawDatagram.Length, ep);
-                }
-                catch (ObjectDisposedException) { }
-                catch (SocketException) { }
+                _ = SendUdpDatagramAsync(_udpClient, rawDatagram, rawDatagram.Length, ep);
             }
         }
+    }
+
+    private static async Task SendUdpDatagramAsync(UdpClient udp, byte[] datagram, int length, IPEndPoint ep)
+    {
+        try
+        {
+            await udp.SendAsync(datagram, length, ep).ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException) { }
+        catch (SocketException) { }
     }
 
     private async Task WatchdogLoopAsync(CancellationToken ct)
@@ -464,48 +529,49 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
         return Task.WhenAll(sends);
     }
 
-    private static async Task SendToPeerAsync(ConnectedPeer peer, ControlMessage message, CancellationToken ct)
+    private static Task SendToPeerAsync(ConnectedPeer peer, ControlMessage message, CancellationToken ct)
     {
         if (peer.IsHost)
         {
             try { peer.LocalControlSink?.Invoke(message); }
             catch { /* A failing local sink must not break the server loops */ }
-            return;
+            return Task.CompletedTask;
         }
 
-        if (peer.Stream == null)
-            return;
+        if (peer.Outbound == null)
+            return Task.CompletedTask;
 
-        // A peer that does not drain its socket must not stall everyone else:
-        // on timeout its connection is dropped (a partially written frame is unrecoverable anyway).
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(ControlWriteTimeout);
+        // Enqueue non-blockingly so a slow peer never stalls broadcasts to everyone else.
+        // If the bounded queue overflows, the peer stopped draining its socket and is disconnected.
+        if (!peer.Outbound.Writer.TryWrite(message))
+        {
+            peer.Outbound.Writer.TryComplete();
+            peer.Tcp?.Dispose();
+        }
+        return Task.CompletedTask;
+    }
+
+    private static async Task PeerWriteLoopAsync(ConnectedPeer peer, CancellationToken ct)
+    {
+        if (peer.Stream == null || peer.Outbound == null)
+            return;
 
         try
         {
-            await peer.WriteLock.WaitAsync(timeout.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            if (!ct.IsCancellationRequested)
-                peer.Tcp?.Dispose();
-            return;
-        }
-
-        try
-        {
-            await ControlFraming.WriteAsync(peer.Stream, message, timeout.Token).ConfigureAwait(false);
+            await foreach (var message in peer.Outbound.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeout.CancelAfter(ControlWriteTimeout);
+                await ControlFraming.WriteAsync(peer.Stream, message, timeout.Token).ConfigureAwait(false);
+            }
         }
         catch (IOException) { }
+        catch (SocketException) { }
         catch (ObjectDisposedException) { }
         catch (OperationCanceledException)
         {
             if (!ct.IsCancellationRequested)
                 peer.Tcp?.Dispose();
-        }
-        finally
-        {
-            peer.WriteLock.Release();
         }
     }
 
