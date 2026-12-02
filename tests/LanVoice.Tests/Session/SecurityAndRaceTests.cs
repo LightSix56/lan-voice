@@ -287,4 +287,92 @@ public class SecurityAndRaceTests
         Assert.NotNull(firstReply);
         Assert.Equal(ControlMessageType.JoinAccepted, firstReply!.Type);
     }
+
+    [Fact]
+    public async Task StreamRelay_ConcurrentSubscribePublishEnd_AlwaysCompletesSubscribers()
+    {
+        await using var server = new RoomServer(IPAddress.Loopback, port: 0);
+        await server.StartAsync();
+        await using var host = new VoiceClient();
+        await host.ConnectLocalAsync(server, "Host");
+
+        byte[] fakeKey = MediaFrame.WrapH264(true, [0x00, 0x00, 0x00, 0x01, 0x65, 0x88]);
+        for (int round = 0; round < 30; round++)
+        {
+            var publisher = server.StartLocalStream();
+            var endedSignals = new System.Collections.Concurrent.ConcurrentBag<Task>();
+            var subs = new System.Collections.Concurrent.ConcurrentBag<IDisposable>();
+            using var startGate = new ManualResetEventSlim(false);
+
+            var pubTask = Task.Run(() =>
+            {
+                startGate.Wait();
+                for (int i = 0; i < 20; i++)
+                    publisher.PublishFrame(fakeKey);
+                publisher.Dispose();
+            });
+
+            var subTasks = Enumerable.Range(0, 4).Select(_ => Task.Run(() =>
+            {
+                startGate.Wait();
+                try
+                {
+                    var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var sub = server.SubscribeLocalStream(1, _ => { }, () => tcs.TrySetResult());
+                    subs.Add(sub);
+                    endedSignals.Add(tcs.Task);
+                }
+                catch (InvalidOperationException)
+                {
+                    // Stream already ended before SubscribeLocalStream looked it up.
+                }
+            })).ToArray();
+
+            startGate.Set();
+            await Task.WhenAll(subTasks.Append(pubTask));
+
+            try
+            {
+                await Task.WhenAll(endedSignals).WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            finally
+            {
+                foreach (var s in subs)
+                    s.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task PeerWriteLoop_WriteFailure_DisconnectsBrokenPeer()
+    {
+        await using var server = new RoomServer(IPAddress.Loopback, port: 0);
+        await server.StartAsync();
+        await using var host = new VoiceClient();
+        await host.ConnectLocalAsync(server, "Host");
+
+        using var brokenTcp = new TcpClient();
+        await brokenTcp.ConnectAsync(IPAddress.Loopback, server.BoundPort);
+        var stream = brokenTcp.GetStream();
+        await ControlFraming.WriteAsync(stream, ControlMessage.CreateJoinRequest("Broken"), default);
+        var accepted = await ControlFraming.ReadAsync(stream, default);
+        Assert.NotNull(accepted);
+        Assert.Equal(ControlMessageType.JoinAccepted, accepted!.Type);
+
+        // Stop reading on the client without closing the send half (FIN): ReadAsync on server stays idle
+        // until PeerWriteLoopAsync hits RST/IOException on outbound writes and disposes peer.Tcp in finally.
+        brokenTcp.Client.Shutdown(SocketShutdown.Receive);
+
+        for (int i = 0; i < 5; i++)
+        {
+            await host.SendChatAsync($"probe-{i}");
+            await Task.Delay(50);
+        }
+
+        var deadline = DateTime.UtcNow.AddSeconds(2);
+        while (DateTime.UtcNow < deadline && host.GetParticipants().Count > 1)
+            await Task.Delay(25);
+
+        Assert.Single(host.GetParticipants());
+    }
 }

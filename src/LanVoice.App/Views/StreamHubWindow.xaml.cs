@@ -21,16 +21,19 @@ public partial class StreamHubWindow : Window
     private readonly MainViewModel _vm;
     private readonly StreamAudioPlayer _audio;
     private readonly Stopwatch _fpsClock = Stopwatch.StartNew();
-    private readonly object _h264Lock = new();
+    private readonly object _decoderLock = new();
+    private readonly object _frameLock = new();
+    private readonly List<byte[]> _spareBgra = new(3);
     private CancellationTokenSource? _watchCts;
     private H264VideoDecoder? _h264Decoder;
+    private int _decoderGeneration;
     private WriteableBitmap? _h264Bitmap;
     private BitmapSource? _pending;
     private (byte[] Bgra, int Width, int Height)? _pendingBgra;
-    private byte[] _bgraStaging = [];
     private int _renderQueued;
     private int _framesThisSecond;
     private int _generation;
+    private int _closed;
     private bool _isFullScreen;
     private WindowState _restoreState;
 
@@ -67,7 +70,7 @@ public partial class StreamHubWindow : Window
 
         _watchCts?.Cancel();
         _watchCts = new CancellationTokenSource();
-        int generation = ++_generation;
+        int generation = Interlocked.Increment(ref _generation);
         CurrentPeerId = peerId;
         _audio.Clear();
 
@@ -75,13 +78,14 @@ public partial class StreamHubWindow : Window
         Title = $"Трансляция: {nick} — LanVoice";
         Picture.Source = null;
         _h264Bitmap = null;
-        _pending = null;
-        _pendingBgra = null;
-        lock (_h264Lock)
+        lock (_frameLock)
         {
-            _h264Decoder?.Dispose();
-            _h264Decoder = null;
+            if (_pendingBgra is { } dropped)
+                RecycleBgraBufferLocked(dropped.Bgra);
+            _pendingBgra = null;
+            _pending = null;
         }
+        _ = Task.Run(() => ResetDecoderForGeneration(generation));
         Overlay.Text = $"Подключение к трансляции {nick}…";
         Overlay.Visibility = Visibility.Visible;
         Stats.Text = nick;
@@ -98,7 +102,7 @@ public partial class StreamHubWindow : Window
                 _audio.Push,
                 (isKey, au) => OnH264(isKey, au, generation),
                 ct);
-            if (generation != _generation)
+            if (generation != Volatile.Read(ref _generation))
                 return;
 
             Overlay.Text = "Трансляция завершена.";
@@ -108,7 +112,7 @@ public partial class StreamHubWindow : Window
 
             // Like Discord: move on to another live stream if there is one.
             await Task.Delay(1500);
-            if (generation == _generation && _vm.LiveStreams.FirstOrDefault(p => p.PeerId != peerId) is { } next)
+            if (generation == Volatile.Read(ref _generation) && _vm.LiveStreams.FirstOrDefault(p => p.PeerId != peerId) is { } next)
                 SwitchTo(next.PeerId);
         }
         catch (OperationCanceledException)
@@ -116,7 +120,7 @@ public partial class StreamHubWindow : Window
         }
         catch (Exception ex)
         {
-            if (generation == _generation)
+            if (generation == Volatile.Read(ref _generation))
             {
                 Overlay.Text = $"Не удалось открыть трансляцию:\n{ex.Message}";
                 Overlay.Visibility = Visibility.Visible;
@@ -124,18 +128,25 @@ public partial class StreamHubWindow : Window
         }
     }
 
-    // Network thread: decode here, the UI thread only shows the newest picture.
+    // Network thread: decode outside UI/frame locks; under _frameLock only swap buffer references.
     private void OnH264(bool isKeyframe, byte[] annexBAu, int generation)
     {
-        if (generation != Volatile.Read(ref _generation))
+        if (generation != Volatile.Read(ref _generation) || Volatile.Read(ref _closed) != 0)
             return;
 
-        byte[] copy;
+        byte[]? staged = null;
         int w, h;
-        lock (_h264Lock)
+        lock (_decoderLock)
         {
-            if (generation != Volatile.Read(ref _generation))
+            if (generation != Volatile.Read(ref _generation) || Volatile.Read(ref _closed) != 0)
                 return;
+
+            if (_decoderGeneration < generation)
+            {
+                _h264Decoder?.Dispose();
+                _h264Decoder = null;
+                _decoderGeneration = generation;
+            }
 
             try
             {
@@ -144,19 +155,34 @@ public partial class StreamHubWindow : Window
                     return;
 
                 int needed = w * 4 * h;
-                if (_bgraStaging.Length != needed)
-                    _bgraStaging = new byte[needed];
-                Buffer.BlockCopy(bgra, 0, _bgraStaging, 0, needed);
-                copy = _bgraStaging;
-                _pendingBgra = (copy, w, h);
-                _pending = null;
+                staged = RentBgraBuffer(needed);
+                Buffer.BlockCopy(bgra, 0, staged, 0, needed);
             }
             catch
             {
                 _h264Decoder?.Dispose();
                 _h264Decoder = null;
+                if (staged != null)
+                {
+                    lock (_frameLock)
+                        RecycleBgraBufferLocked(staged);
+                }
                 return;
             }
+        }
+
+        lock (_frameLock)
+        {
+            if (generation != Volatile.Read(ref _generation) || Volatile.Read(ref _closed) != 0)
+            {
+                RecycleBgraBufferLocked(staged);
+                return;
+            }
+
+            if (_pendingBgra is { } dropped)
+                RecycleBgraBufferLocked(dropped.Bgra);
+            _pendingBgra = (staged, w, h);
+            _pending = null;
         }
 
         if (Interlocked.Exchange(ref _renderQueued, 1) == 0)
@@ -178,12 +204,17 @@ public partial class StreamHubWindow : Window
             return;
         }
 
-        if (generation != Volatile.Read(ref _generation))
-            return;
+        lock (_frameLock)
+        {
+            if (generation != Volatile.Read(ref _generation) || Volatile.Read(ref _closed) != 0)
+                return;
 
-        lock (_h264Lock)
+            if (_pendingBgra is { } dropped)
+                RecycleBgraBufferLocked(dropped.Bgra);
             _pendingBgra = null;
-        Interlocked.Exchange(ref _pending, bitmap);
+            _pending = bitmap;
+        }
+
         if (Interlocked.Exchange(ref _renderQueued, 1) == 0)
             Dispatcher.BeginInvoke(RenderPending, DispatcherPriority.Render);
     }
@@ -192,22 +223,39 @@ public partial class StreamHubWindow : Window
     {
         Volatile.Write(ref _renderQueued, 0);
 
-        BitmapSource? shownSource = null;
-        lock (_h264Lock)
+        (byte[] Bgra, int Width, int Height)? raw;
+        BitmapSource? jpegBitmap = null;
+        lock (_frameLock)
         {
-            if (_pendingBgra is { } raw)
+            raw = _pendingBgra;
+            _pendingBgra = null;
+            if (raw == null)
             {
-                _pendingBgra = null;
-                if (_h264Bitmap == null || _h264Bitmap.PixelWidth != raw.Width || _h264Bitmap.PixelHeight != raw.Height)
-                    _h264Bitmap = new WriteableBitmap(raw.Width, raw.Height, 96, 96, PixelFormats.Bgr32, null);
-
-                _h264Bitmap.WritePixels(new Int32Rect(0, 0, raw.Width, raw.Height), raw.Bgra, raw.Width * 4, 0);
-                shownSource = _h264Bitmap;
+                jpegBitmap = _pending;
+                _pending = null;
             }
         }
-        if (shownSource == null && Interlocked.Exchange(ref _pending, null) is { } bmp)
+
+        BitmapSource? shownSource = null;
+        if (raw is { } frame)
         {
-            shownSource = bmp;
+            try
+            {
+                if (_h264Bitmap == null || _h264Bitmap.PixelWidth != frame.Width || _h264Bitmap.PixelHeight != frame.Height)
+                    _h264Bitmap = new WriteableBitmap(frame.Width, frame.Height, 96, 96, PixelFormats.Bgr32, null);
+
+                _h264Bitmap.WritePixels(new Int32Rect(0, 0, frame.Width, frame.Height), frame.Bgra, frame.Width * 4, 0);
+                shownSource = _h264Bitmap;
+            }
+            finally
+            {
+                lock (_frameLock)
+                    RecycleBgraBufferLocked(frame.Bgra);
+            }
+        }
+        else if (jpegBitmap != null)
+        {
+            shownSource = jpegBitmap;
         }
 
         if (shownSource == null)
@@ -304,15 +352,59 @@ public partial class StreamHubWindow : Window
         _isFullScreen = !_isFullScreen;
     }
 
+    private byte[] RentBgraBuffer(int needed)
+    {
+        lock (_frameLock)
+        {
+            for (int i = _spareBgra.Count - 1; i >= 0; i--)
+            {
+                var candidate = _spareBgra[i];
+                _spareBgra.RemoveAt(i);
+                if (candidate.Length == needed)
+                    return candidate;
+            }
+        }
+        return new byte[needed];
+    }
+
+    private void RecycleBgraBufferLocked(byte[] buffer)
+    {
+        if (Volatile.Read(ref _closed) == 0 && _spareBgra.Count < 3)
+            _spareBgra.Add(buffer);
+    }
+
+    private void ResetDecoderForGeneration(int generation)
+    {
+        lock (_decoderLock)
+        {
+            if (_decoderGeneration < generation)
+            {
+                _h264Decoder?.Dispose();
+                _h264Decoder = null;
+                _decoderGeneration = generation;
+            }
+        }
+    }
+
     protected override void OnClosed(EventArgs e)
     {
-        _generation++;
+        Volatile.Write(ref _closed, 1);
+        Interlocked.Increment(ref _generation);
         _watchCts?.Cancel();
-        lock (_h264Lock)
+        lock (_frameLock)
         {
-            _h264Decoder?.Dispose();
-            _h264Decoder = null;
+            _pendingBgra = null;
+            _pending = null;
+            _spareBgra.Clear();
         }
+        _ = Task.Run(() =>
+        {
+            lock (_decoderLock)
+            {
+                _h264Decoder?.Dispose();
+                _h264Decoder = null;
+            }
+        });
         _audio.Dispose();
         base.OnClosed(e);
     }

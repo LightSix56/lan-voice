@@ -568,10 +568,11 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
         catch (IOException) { }
         catch (SocketException) { }
         catch (ObjectDisposedException) { }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) { }
+        finally
         {
-            if (!ct.IsCancellationRequested)
-                peer.Tcp?.Dispose();
+            peer.Outbound.Writer.TryComplete();
+            try { peer.Tcp?.Dispose(); } catch { }
         }
     }
 

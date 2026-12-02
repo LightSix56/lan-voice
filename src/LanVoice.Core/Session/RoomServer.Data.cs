@@ -43,6 +43,9 @@ public sealed partial class RoomServer
 
             lock (_videoCacheSync)
             {
+                if (_ended)
+                    return;
+
                 if (kind == MediaFrameKind.Video)
                 {
                     _lastVideo = frame;
@@ -113,9 +116,23 @@ public sealed partial class RoomServer
 
         public void End()
         {
-            _ended = true;
-            foreach (var id in _subscribers.Keys)
-                Unsubscribe(id);
+            List<MediaQueue> queues;
+            lock (_videoCacheSync)
+            {
+                if (_ended)
+                    return;
+
+                _ended = true;
+                queues = new List<MediaQueue>(_subscribers.Count);
+                foreach (var id in _subscribers.Keys)
+                {
+                    if (_subscribers.TryRemove(id, out var queue))
+                        queues.Add(queue);
+                }
+            }
+
+            foreach (var queue in queues)
+                queue.Complete();
         }
     }
 
