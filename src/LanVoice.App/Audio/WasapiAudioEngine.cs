@@ -1,5 +1,6 @@
 using LanVoice.Core.Audio;
 using NAudio.CoreAudioApi;
+using NAudio.Effects;
 using NAudio.Wave;
 using NAudio.Wave.SampleProviders;
 
@@ -17,14 +18,19 @@ public sealed class WasapiAudioEngine : IDisposable
         private readonly BufferedWaveProvider _buffer;
         private readonly ISampleProvider _resampledMono48k;
         private readonly Action<float[]> _onFrameReady;
+        private readonly Func<bool> _noiseSuppressionEnabled;
+        private readonly NoiseSuppressionEffect _noiseSuppression = new();
+        private bool _noiseSuppressionWasOn;
         private readonly float[] _readScratch = new float[AudioConstants.FrameSamples];
         private readonly float[] _accumFrame = new float[AudioConstants.FrameSamples];
         private int _accumPos;
 
-        public CapturePipeline(MMDevice device, Action<float[]> onFrameReady, Action<string> onError)
+        public CapturePipeline(MMDevice device, Action<float[]> onFrameReady, Action<string> onError, Func<bool> noiseSuppressionEnabled)
         {
             _device = device;
             _onFrameReady = onFrameReady;
+            _noiseSuppressionEnabled = noiseSuppressionEnabled;
+            ((IAudioEffect)_noiseSuppression).Configure(WaveFormat.CreateIeeeFloatWaveFormat(AudioConstants.SampleRate, 1));
             WasapiCapture? capture = null;
 
             try
@@ -93,6 +99,14 @@ public sealed class WasapiAudioEngine : IDisposable
 
                 if (_accumPos == AudioConstants.FrameSamples)
                 {
+                    bool suppress = _noiseSuppressionEnabled();
+                    if (suppress)
+                    {
+                        if (!_noiseSuppressionWasOn)
+                            _noiseSuppression.Reset();
+                        _noiseSuppression.Process(_accumFrame);
+                    }
+                    _noiseSuppressionWasOn = suppress;
                     _onFrameReady(_accumFrame);
                     _accumPos = 0;
                 }
@@ -110,12 +124,14 @@ public sealed class WasapiAudioEngine : IDisposable
     private sealed class VoiceMixerSampleProvider : ISampleProvider
     {
         private readonly Action<float[]> _pullFrame;
+        private readonly SoundEffects _sfx;
         private readonly float[] _staging = new float[AudioConstants.FrameSamples];
         private int _stagingPos = AudioConstants.FrameSamples;
 
-        public VoiceMixerSampleProvider(Action<float[]> pullFrame)
+        public VoiceMixerSampleProvider(Action<float[]> pullFrame, SoundEffects sfx)
         {
             _pullFrame = pullFrame;
+            _sfx = sfx;
             WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(AudioConstants.SampleRate, 1);
         }
 
@@ -129,6 +145,7 @@ public sealed class WasapiAudioEngine : IDisposable
                 if (_stagingPos >= AudioConstants.FrameSamples)
                 {
                     _pullFrame(_staging);
+                    _sfx.MixInto(_staging);
                     _stagingPos = 0;
                 }
 
@@ -149,6 +166,17 @@ public sealed class WasapiAudioEngine : IDisposable
     private readonly Action<bool> _onStreamLost;
 
     private CapturePipeline? _capturePipeline;
+    private volatile bool _noiseSuppressionEnabled;
+
+    /// <summary>Notification chimes mixed into the call output.</summary>
+    public SoundEffects Sfx { get; } = new();
+
+    /// <summary>Spectral noise suppression on the microphone (fans, keyboard hum).</summary>
+    public bool NoiseSuppressionEnabled
+    {
+        get => _noiseSuppressionEnabled;
+        set => _noiseSuppressionEnabled = value;
+    }
     private WasapiOut? _wasapiOut;
     private MMDevice? _outputDevice;
 
@@ -204,7 +232,7 @@ public sealed class WasapiAudioEngine : IDisposable
                 {
                     _onAudioError(msg);
                     _onStreamLost(true);
-                });
+                }, () => _noiseSuppressionEnabled);
             }
             catch (Exception ex)
             {
@@ -235,7 +263,7 @@ public sealed class WasapiAudioEngine : IDisposable
                 using var audioClient = device.CreateAudioClient();
                 var targetFmt = audioClient.MixFormat;
 
-                ISampleProvider provider = new VoiceMixerSampleProvider(_onOutputPull);
+                ISampleProvider provider = new VoiceMixerSampleProvider(_onOutputPull, Sfx);
                 if (targetFmt.SampleRate != AudioConstants.SampleRate)
                     provider = new WdlResamplingSampleProvider(provider, targetFmt.SampleRate);
 

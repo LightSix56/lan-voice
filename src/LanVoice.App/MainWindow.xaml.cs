@@ -6,6 +6,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using LanVoice.App.Sharing;
+using LanVoice.App.Stickers;
 using LanVoice.App.ViewModels;
 using Microsoft.Win32;
 
@@ -15,16 +16,29 @@ public partial class MainWindow : Window
 {
     private readonly MainViewModel _vm;
     private bool _chatAutoScroll = true;
+    private ChatMessageItem? _reactionTarget;
 
     public MainWindow()
     {
         InitializeComponent();
-        _vm = new MainViewModel(Dispatcher);
+        _vm = new MainViewModel(Dispatcher)
+        {
+            IsWindowActive = () => IsActive && WindowState != WindowState.Minimized,
+            FlashWindow = FlashTaskbar
+        };
         DataContext = _vm;
 
         ChatScroll.ScrollChanged += ChatScroll_ScrollChanged;
         _vm.Chat.MessageAdded += OnChatMessageAdded;
+        _vm.Chat.ScrollToRequested += item =>
+        {
+            if (MessageList.ItemContainerGenerator.ContainerFromItem(item) is FrameworkElement container)
+                container.BringIntoView();
+        };
+        ReactionChoices.ItemsSource = ChatViewModel.QuickReactions.Concat(ChatViewModel.EmojiPalette.Take(36)).Distinct().ToList();
     }
+
+    // ---------------- Room / voice ----------------
 
     private void RefreshInterfaces_Click(object sender, RoutedEventArgs e) => _vm.RefreshInterfaces();
     private async void CreateRoom_Click(object sender, RoutedEventArgs e) => await _vm.CreateRoomAsync();
@@ -33,9 +47,11 @@ public partial class MainWindow : Window
     private void CopyAddress_Click(object sender, RoutedEventArgs e) => _vm.CopyHostAddress();
     private async void ToggleMute_Click(object sender, RoutedEventArgs e) => await _vm.ToggleMuteAsync();
     private void ToggleDeafen_Click(object sender, RoutedEventArgs e) => _vm.ToggleDeafen();
-    // Monitors may be plugged in/out at any time: refresh the list every time it is opened.
-    private void Monitors_DropDownOpened(object? sender, EventArgs e) => _vm.RefreshMonitors();
     private async void ToggleShare_Click(object sender, RoutedEventArgs e) => await _vm.ToggleShareAsync();
+    private void PttKey_Click(object sender, RoutedEventArgs e) => _vm.BeginPushToTalkKeyCapture();
+
+    // Windows and monitors come and go: refresh the list every time it is opened.
+    private void CaptureTargets_DropDownOpened(object? sender, EventArgs e) => _vm.RefreshCaptureTargets();
 
     private void WatchStream_Click(object sender, RoutedEventArgs e)
     {
@@ -43,7 +59,13 @@ public partial class MainWindow : Window
             _vm.WatchStream(participant);
     }
 
-    // ---------------- Chat ----------------
+    private void ParticipantLocalMute_Click(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is ParticipantViewItem participant)
+            participant.ToggleLocalMute();
+    }
+
+    // ---------------- Chat input ----------------
 
     private async void SendChat_Click(object sender, RoutedEventArgs e)
     {
@@ -57,6 +79,19 @@ public partial class MainWindow : Window
         {
             e.Handled = true;
             await _vm.Chat.SendDraftAsync();
+            return;
+        }
+
+        if (e.Key == Key.Escape && _vm.Chat.CancelReplyOrEdit())
+        {
+            e.Handled = true;
+            return;
+        }
+
+        if (e.Key == Key.Up && ChatInput.Text.Length == 0 && _vm.Chat.BeginEditLast())
+        {
+            e.Handled = true;
+            ChatInput.CaretIndex = ChatInput.Text.Length;
             return;
         }
 
@@ -117,6 +152,77 @@ public partial class MainWindow : Window
         }
     }
 
+    // ---------------- Emoji, stickers, reactions ----------------
+
+    private void Picker_Click(object sender, RoutedEventArgs e)
+    {
+        _vm.Stickers.EnsureBuiltInPack();
+        PickerPopup.IsOpen = !PickerPopup.IsOpen;
+    }
+
+    private void Emoji_Click(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is not string emoji)
+            return;
+        _vm.Chat.InsertEmoji(emoji, ChatInput.CaretIndex, out int caret);
+        ChatInput.Focus();
+        ChatInput.CaretIndex = caret;
+    }
+
+    private async void Sticker_Click(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is not StickerItem sticker)
+            return;
+        PickerPopup.IsOpen = false;
+        await _vm.Chat.SendStickerAsync(sticker);
+        ChatInput.Focus();
+    }
+
+    private void RemoveSticker_Click(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is StickerItem sticker)
+            _vm.Stickers.Remove(sticker);
+    }
+
+    private void AddSticker_Click(object sender, RoutedEventArgs e)
+    {
+        PickerPopup.IsOpen = false;
+        var dialog = new OpenFileDialog
+        {
+            Title = "Добавить стикер",
+            Filter = "Картинки|*.png;*.gif;*.jpg;*.jpeg;*.webp;*.bmp",
+            Multiselect = true
+        };
+        if (dialog.ShowDialog(this) != true)
+            return;
+
+        foreach (var file in dialog.FileNames)
+        {
+            try { _vm.Stickers.Add(file); }
+            catch (Exception ex) { MessageBox.Show(this, ex.Message, "Стикер не добавлен", MessageBoxButton.OK, MessageBoxImage.Warning); }
+        }
+        PickerPopup.IsOpen = true;
+    }
+
+    private void ReactionPicker_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: ChatMessageItem item } button)
+            return;
+        _reactionTarget = item;
+        ReactionPopup.PlacementTarget = button;
+        ReactionPopup.IsOpen = true;
+    }
+
+    private void ReactionChoice_Click(object sender, RoutedEventArgs e)
+    {
+        ReactionPopup.IsOpen = false;
+        if ((sender as FrameworkElement)?.DataContext is string emoji && _reactionTarget != null)
+            _ = _vm.Chat.ToggleReactionAsync(_reactionTarget, emoji);
+        _reactionTarget = null;
+    }
+
+    // ---------------- Scrolling & notifications ----------------
+
     private void ChatScroll_ScrollChanged(object sender, ScrollChangedEventArgs e)
     {
         // Stick to the bottom unless the user scrolled up to read history.
@@ -132,13 +238,12 @@ public partial class MainWindow : Window
             _chatAutoScroll = true;
         if (_chatAutoScroll)
             ChatScroll.ScrollToEnd();
-
-        if (fromOther && !IsActive)
-            FlashTaskbar();
     }
 
     private void FlashTaskbar()
     {
+        if (IsActive)
+            return;
         var hwnd = new WindowInteropHelper(this).Handle;
         if (hwnd == IntPtr.Zero)
             return;
@@ -159,6 +264,6 @@ public partial class MainWindow : Window
         base.OnClosing(e);
         DataContext = null;
         _vm.StopTimersAndFlushSettings();
-        Task.Run(() => _vm.DisposeAsync().AsTask()).Wait(TimeSpan.FromSeconds(1));
+        Task.Run(() => _vm.DisposeAsync().AsTask()).Wait(TimeSpan.FromSeconds(1.5));
     }
 }

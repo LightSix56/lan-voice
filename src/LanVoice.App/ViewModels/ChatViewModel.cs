@@ -4,11 +4,15 @@ using System.Diagnostics;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using LanVoice.App.Audio;
+using LanVoice.App.Controls;
 using LanVoice.App.Sharing;
+using LanVoice.App.Stickers;
 using LanVoice.Core.Protocol;
 using LanVoice.Core.Session;
 
@@ -42,66 +46,141 @@ public abstract class ObservableObject : INotifyPropertyChanged
     }
 }
 
-public sealed class ChatMessageItem : ObservableObject
+public static class Palette
 {
     private static readonly Brush[] NickBrushes =
     [
-        Freeze(new SolidColorBrush(Color.FromRgb(0x60, 0xA5, 0xFA))),
-        Freeze(new SolidColorBrush(Color.FromRgb(0xF4, 0x72, 0xB6))),
-        Freeze(new SolidColorBrush(Color.FromRgb(0x34, 0xD3, 0x99))),
-        Freeze(new SolidColorBrush(Color.FromRgb(0xFB, 0xBF, 0x24))),
-        Freeze(new SolidColorBrush(Color.FromRgb(0xA7, 0x8B, 0xFA))),
-        Freeze(new SolidColorBrush(Color.FromRgb(0xF8, 0x71, 0x71))),
-        Freeze(new SolidColorBrush(Color.FromRgb(0x2D, 0xD4, 0xBF))),
-        Freeze(new SolidColorBrush(Color.FromRgb(0xFD, 0xBA, 0x74)))
+        Freeze(Color.FromRgb(0x60, 0xA5, 0xFA)),
+        Freeze(Color.FromRgb(0xF4, 0x72, 0xB6)),
+        Freeze(Color.FromRgb(0x34, 0xD3, 0x99)),
+        Freeze(Color.FromRgb(0xFB, 0xBF, 0x24)),
+        Freeze(Color.FromRgb(0xA7, 0x8B, 0xFA)),
+        Freeze(Color.FromRgb(0xF8, 0x71, 0x71)),
+        Freeze(Color.FromRgb(0x2D, 0xD4, 0xBF)),
+        Freeze(Color.FromRgb(0xFD, 0xBA, 0x74))
     ];
 
-    private BitmapSource? _imagePreview;
+    public static Brush ForPeer(ushort peerId) => NickBrushes[peerId % NickBrushes.Length];
+
+    public static string Initials(string nickname)
+    {
+        var parts = nickname.Split([' ', '-', '_', '.'], StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length >= 2)
+            return (char.ToUpperInvariant(parts[0][0]).ToString() + char.ToUpperInvariant(parts[1][0])).Trim();
+        return nickname.Length == 0 ? "?" : char.ToUpperInvariant(nickname[0]).ToString();
+    }
+
+    private static Brush Freeze(Color c)
+    {
+        var b = new SolidColorBrush(c);
+        b.Freeze();
+        return b;
+    }
+}
+
+public sealed class ReactionView : ObservableObject
+{
+    public ReactionView(string emoji, int count, bool isMine)
+    {
+        Emoji = emoji;
+        Count = count;
+        IsMine = isMine;
+    }
+
+    public string Emoji { get; }
+    public int Count { get; }
+    public bool IsMine { get; }
+    public string Label => $"{Emoji} {Count}";
+}
+
+public sealed class ChatMessageItem : ObservableObject
+{
+    private readonly ChatViewModel _owner;
+    private ChatMessageInfo _info;
+    private string? _imagePath;
     private string? _localPath;
     private bool _isTransferring;
     private double _progress;
     private string _transferText = "";
+    private bool _isHighlighted;
 
-    public ChatMessageItem(ChatMessageInfo info, bool isOwn, bool showHeader)
+    public ChatMessageItem(ChatViewModel owner, ChatMessageInfo info, bool isOwn, bool showHeader, bool isMention, string? replyAuthor, string? replyText)
     {
-        Info = info;
+        _owner = owner;
+        _info = info;
         IsOwn = isOwn;
         ShowHeader = showHeader;
+        IsMention = isMention;
+        ReplyAuthor = replyAuthor;
+        ReplyText = replyText;
         TimeText = DateTimeOffset.FromUnixTimeMilliseconds(info.TimestampUnixMs).ToLocalTime().ToString("HH:mm");
-        NickBrush = NickBrushes[info.FromPeerId % NickBrushes.Length];
+        NickBrush = Palette.ForPeer(info.FromPeerId);
+        Initials = Palette.Initials(info.Nickname);
+        RebuildReactions();
+
+        ReplyCommand = new RelayCommand(_ => _owner.BeginReply(this));
+        EditCommand = new RelayCommand(_ => _owner.BeginEdit(this));
+        DeleteCommand = new RelayCommand(_ => _ = _owner.DeleteAsync(this));
+        ReactCommand = new RelayCommand(p => { if (p is string e) _ = _owner.ToggleReactionAsync(this, e); });
+        ToggleReactionCommand = new RelayCommand(p => { if (p is ReactionView r) _ = _owner.ToggleReactionAsync(this, r.Emoji); });
+        CopyCommand = new RelayCommand(_ => _owner.CopyText(this));
+        SaveStickerCommand = new RelayCommand(_ => _owner.SaveAsSticker(this));
+        DownloadCommand = new RelayCommand(_ => _ = _owner.DownloadAsync(this));
+        OpenCommand = new RelayCommand(_ => _owner.Open(this));
+        ShowInFolderCommand = new RelayCommand(_ => _owner.ShowInFolder(this));
+        JumpToReplyCommand = new RelayCommand(_ => _owner.JumpTo(_info.ReplyToId));
     }
 
-    private static Brush Freeze(SolidColorBrush b) { b.Freeze(); return b; }
-
-    public ChatMessageInfo Info { get; }
+    public ChatMessageInfo Info => _info;
+    public long MessageId => _info.MessageId;
+    public ushort FromPeerId => _info.FromPeerId;
     public bool IsOwn { get; }
     public bool ShowHeader { get; }
-    public string Nickname => Info.Nickname;
-    public string Text => Info.Text;
-    public bool HasText => !string.IsNullOrEmpty(Info.Text);
+    public bool IsMention { get; }
+    public string Nickname => _info.Nickname;
+    public string Initials { get; }
+    public string Text => _info.Text;
+    public bool HasText => !string.IsNullOrEmpty(_info.Text);
+    public bool IsEdited => _info.IsEdited;
     public string TimeText { get; }
     public Brush NickBrush { get; }
+    public IEnumerable<string> MentionNames => _owner.MentionNames;
 
-    public ChatAttachment? Attachment => Info.Attachment;
-    public bool HasAttachment => Info.Attachment != null;
-    public string FileName => Info.Attachment?.FileName ?? "";
-    public string SizeText => Info.Attachment == null ? "" : FormatSize(Info.Attachment.FileSize);
+    public string? ReplyAuthor { get; }
+    public string? ReplyText { get; }
+    public bool HasReply => ReplyAuthor != null;
 
-    public BitmapSource? ImagePreview
+    public ObservableCollection<ReactionView> Reactions { get; } = [];
+    public bool HasReactions => Reactions.Count > 0;
+
+    public bool CanEdit => IsOwn;
+    public bool CanDelete => IsOwn || _owner.IsHost;
+
+    public ChatAttachment? Attachment => _info.Attachment;
+    public bool HasAttachment => _info.Attachment != null;
+    public bool IsSticker => _info.Attachment?.IsSticker == true;
+    public bool IsImage => _info.Attachment?.IsImage == true;
+    public string FileName => _info.Attachment?.FileName ?? "";
+    public string SizeText => _info.Attachment == null ? "" : FormatSize(_info.Attachment.FileSize);
+
+    /// <summary>Downloaded picture (cache) shown inline: animated if it is a GIF.</summary>
+    public string? ImagePath
     {
-        get => _imagePreview;
+        get => _imagePath;
         set
         {
-            if (Set(ref _imagePreview, value))
+            if (Set(ref _imagePath, value))
             {
                 OnPropertyChanged(nameof(HasImagePreview));
+                OnPropertyChanged(nameof(HasStickerPreview));
                 OnPropertyChanged(nameof(ShowFileCard));
             }
         }
     }
 
-    public bool HasImagePreview => _imagePreview != null;
-    public bool ShowFileCard => HasAttachment && !HasImagePreview;
+    public bool HasImagePreview => _imagePath != null && !IsSticker;
+    public bool HasStickerPreview => _imagePath != null && IsSticker;
+    public bool ShowFileCard => HasAttachment && _imagePath == null && !(IsSticker && _isTransferring);
 
     public string? LocalPath
     {
@@ -116,8 +195,6 @@ public sealed class ChatMessageItem : ObservableObject
         }
     }
 
-    public string? CachePath { get; set; }
-
     public bool IsDownloaded => _localPath != null;
     public bool CanDownload => !IsDownloaded && !_isTransferring;
 
@@ -127,7 +204,10 @@ public sealed class ChatMessageItem : ObservableObject
         set
         {
             if (Set(ref _isTransferring, value))
+            {
                 OnPropertyChanged(nameof(CanDownload));
+                OnPropertyChanged(nameof(ShowFileCard));
+            }
         }
     }
 
@@ -141,6 +221,43 @@ public sealed class ChatMessageItem : ObservableObject
     {
         get => _transferText;
         set => Set(ref _transferText, value);
+    }
+
+    /// <summary>Briefly set when the user jumps to this message from a reply.</summary>
+    public bool IsHighlighted
+    {
+        get => _isHighlighted;
+        set => Set(ref _isHighlighted, value);
+    }
+
+    public ICommand ReplyCommand { get; }
+    public ICommand EditCommand { get; }
+    public ICommand DeleteCommand { get; }
+    public ICommand ReactCommand { get; }
+    public ICommand ToggleReactionCommand { get; }
+    public ICommand CopyCommand { get; }
+    public ICommand SaveStickerCommand { get; }
+    public ICommand DownloadCommand { get; }
+    public ICommand OpenCommand { get; }
+    public ICommand ShowInFolderCommand { get; }
+    public ICommand JumpToReplyCommand { get; }
+    public IReadOnlyList<string> QuickReactions => ChatViewModel.QuickReactions;
+
+    public void Update(ChatMessageInfo info)
+    {
+        _info = info;
+        OnPropertyChanged(nameof(Text));
+        OnPropertyChanged(nameof(HasText));
+        OnPropertyChanged(nameof(IsEdited));
+        RebuildReactions();
+    }
+
+    private void RebuildReactions()
+    {
+        Reactions.Clear();
+        foreach (var r in _info.Reactions ?? [])
+            Reactions.Add(new ReactionView(r.Emoji, r.PeerIds.Count, r.PeerIds.Contains(_owner.LocalPeerId)));
+        OnPropertyChanged(nameof(HasReactions));
     }
 
     public static string FormatSize(long bytes) => bytes switch
@@ -189,45 +306,103 @@ public sealed class UploadItem : ObservableObject
 public sealed class ChatViewModel : ObservableObject
 {
     public const long AutoDownloadImageLimit = 25L * 1024 * 1024;
+    public const int MaxMessagesInView = 300;
     private static readonly Guid DownloadsFolderId = new("374DE290-123F-4565-9164-39C4925E467B");
+
+    public static readonly IReadOnlyList<string> QuickReactions =
+        ["👍", "❤️", "😂", "😮", "😢", "🔥", "🎉", "👀", "💯", "✅", "❌", "🤝"];
+
+    public static readonly IReadOnlyList<string> EmojiPalette =
+    [
+        "😀", "😁", "😂", "🤣", "😃", "😄", "😅", "😆", "😉", "😊", "😋", "😎", "😍", "😘", "🥰", "🙂",
+        "🤗", "🤩", "🤔", "🤨", "😐", "😑", "😶", "🙄", "😏", "😣", "😥", "😮", "🤐", "😯", "😪", "😫",
+        "🥱", "😴", "😌", "😛", "😜", "😝", "🤤", "😒", "😓", "😔", "😕", "🙃", "🤑", "😲", "🙁", "😖",
+        "😞", "😟", "😤", "😢", "😭", "😦", "😧", "😨", "😩", "🤯", "😬", "😰", "😱", "🥵", "🥶", "😳",
+        "🤪", "😵", "🥴", "😠", "😡", "🤬", "😷", "🤒", "🤕", "🤢", "🤮", "🤧", "😇", "🥳", "🥺", "🤠",
+        "🤡", "🤥", "🤫", "🤭", "🧐", "🤓", "😈", "👿", "👹", "💀", "👻", "👽", "🤖", "💩", "😺", "🙈",
+        "👍", "👎", "👌", "✌️", "🤞", "🤟", "🤘", "👋", "👏", "🙌", "🙏", "💪", "🤝", "👀", "🧠", "❤️",
+        "🧡", "💛", "💚", "💙", "💜", "🖤", "💔", "💯", "💢", "💥", "💫", "💦", "🔥", "✨", "⭐", "🎉",
+        "🎮", "🕹️", "🎧", "🎵", "🏆", "🥇", "⚽", "🍕", "🍔", "🍺", "☕", "🍿", "✅", "❌", "❓", "❗"
+    ];
 
     private readonly VoiceClient _client;
     private readonly Dispatcher _dispatcher;
     private readonly Action<string> _setStatus;
+    private readonly Action<SoundEffect> _playSound;
+    private readonly Func<bool> _isWindowActive;
+    private readonly Action _flash;
     private readonly SemaphoreSlim _uploadSlots = new(2, 2);
     private readonly string _cacheDir = Path.Combine(Path.GetTempPath(), "LanVoice", "cache");
     private readonly string _outgoingDir = Path.Combine(Path.GetTempPath(), "LanVoice", "outgoing");
+    private readonly Dictionary<ushort, (string Nick, DateTime Until)> _typing = new();
+    private readonly DispatcherTimer _typingTimer;
     private CancellationTokenSource _roomCts = new();
+    private DateTime _quietUntilUtc = DateTime.MinValue;
     private string _draftText = "";
     private bool _canChat;
+    private string _typingText = "";
+    private ChatMessageItem? _replyTarget;
+    private ChatMessageItem? _editTarget;
+    private IReadOnlyList<string> _mentionNames = [];
 
-    public ChatViewModel(VoiceClient client, Dispatcher dispatcher, Action<string> setStatus)
+    public ChatViewModel(
+        VoiceClient client,
+        Dispatcher dispatcher,
+        Action<string> setStatus,
+        StickerLibrary stickers,
+        Action<SoundEffect> playSound,
+        Func<bool> isWindowActive,
+        Action flash)
     {
         _client = client;
         _dispatcher = dispatcher;
         _setStatus = setStatus;
+        Stickers = stickers;
+        _playSound = playSound;
+        _isWindowActive = isWindowActive;
+        _flash = flash;
 
-        DownloadCommand = new RelayCommand(p => { if (p is ChatMessageItem m) _ = DownloadAsync(m); });
-        OpenCommand = new RelayCommand(p => { if (p is ChatMessageItem m) Open(m); });
-        ShowInFolderCommand = new RelayCommand(p => { if (p is ChatMessageItem m) ShowInFolder(m); });
-        SaveImageCommand = new RelayCommand(p => { if (p is ChatMessageItem m) _ = SaveImageCopyAsync(m); });
+        _typingTimer = new DispatcherTimer(DispatcherPriority.Background, dispatcher) { Interval = TimeSpan.FromMilliseconds(700) };
+        _typingTimer.Tick += (_, _) => RefreshTyping();
+
+        CancelReplyOrEditCommand = new RelayCommand(_ => CancelReplyOrEdit());
+        SendStickerCommand = new RelayCommand(p => { if (p is StickerItem s) _ = SendStickerAsync(s); });
+        RemoveStickerCommand = new RelayCommand(p => { if (p is StickerItem s) Stickers.Remove(s); });
     }
 
     public ObservableCollection<ChatMessageItem> Messages { get; } = [];
     public ObservableCollection<UploadItem> Uploads { get; } = [];
+    public StickerLibrary Stickers { get; }
+    public IReadOnlyList<string> Emoji => EmojiPalette;
 
-    public ICommand DownloadCommand { get; }
-    public ICommand OpenCommand { get; }
-    public ICommand ShowInFolderCommand { get; }
-    public ICommand SaveImageCommand { get; }
+    public ICommand CancelReplyOrEditCommand { get; }
+    public ICommand SendStickerCommand { get; }
+    public ICommand RemoveStickerCommand { get; }
 
-    /// <summary>Raised on the UI thread after a message is appended (bool = message is from someone else).</summary>
+    /// <summary>Raised on the UI thread after a message is appended (bool = from someone else).</summary>
     public event Action<bool>? MessageAdded;
+
+    /// <summary>Asks the view to scroll a message into view.</summary>
+    public event Action<ChatMessageItem>? ScrollToRequested;
+
+    public ushort LocalPeerId => _client.LocalPeerId;
+    public bool IsHost { get; set; }
+    public string LocalNickname { get; set; } = "";
+
+    public IReadOnlyList<string> MentionNames
+    {
+        get => _mentionNames;
+        set => _mentionNames = value;
+    }
 
     public string DraftText
     {
         get => _draftText;
-        set => Set(ref _draftText, value);
+        set
+        {
+            if (Set(ref _draftText, value) && !string.IsNullOrWhiteSpace(value) && _canChat && _editTarget == null)
+                _ = _client.NotifyTypingAsync();
+        }
     }
 
     public bool CanChat
@@ -236,30 +411,165 @@ public sealed class ChatViewModel : ObservableObject
         set
         {
             if (Set(ref _canChat, value))
+            {
                 OnPropertyChanged(nameof(ChatPlaceholder));
+                if (!value)
+                {
+                    CancelReplyOrEdit();
+                    _typing.Clear();
+                    RefreshTyping();
+                }
+            }
         }
     }
 
-    public string ChatPlaceholder => _canChat
-        ? "Сообщение… (Enter — отправить, Shift+Enter — новая строка, Ctrl+V — вставить картинку)"
-        : "Чат доступен после входа в комнату";
+    public string ChatPlaceholder => !_canChat
+        ? "Чат доступен после входа в комнату"
+        : _editTarget != null
+            ? "Изменение сообщения… (Enter — сохранить, Esc — отмена)"
+            : "Сообщение… (Enter — отправить, ↑ — изменить последнее, Ctrl+V — картинка)";
+
+    public string TypingText
+    {
+        get => _typingText;
+        private set
+        {
+            if (Set(ref _typingText, value))
+                OnPropertyChanged(nameof(HasTyping));
+        }
+    }
+
+    public bool HasTyping => _typingText.Length > 0;
+
+    public ChatMessageItem? ReplyTarget
+    {
+        get => _replyTarget;
+        private set
+        {
+            if (Set(ref _replyTarget, value))
+            {
+                OnPropertyChanged(nameof(HasComposerBanner));
+                OnPropertyChanged(nameof(ComposerBannerText));
+            }
+        }
+    }
+
+    public ChatMessageItem? EditTarget
+    {
+        get => _editTarget;
+        private set
+        {
+            if (Set(ref _editTarget, value))
+            {
+                OnPropertyChanged(nameof(HasComposerBanner));
+                OnPropertyChanged(nameof(ComposerBannerText));
+                OnPropertyChanged(nameof(ChatPlaceholder));
+            }
+        }
+    }
+
+    public bool HasComposerBanner => _replyTarget != null || _editTarget != null;
+
+    public string ComposerBannerText => _editTarget != null
+        ? "✏ Изменение сообщения"
+        : _replyTarget != null
+            ? $"↩ Ответ {_replyTarget.Nickname}: {Preview(_replyTarget.Info)}"
+            : "";
+
+    // ---------------- Incoming ----------------
 
     /// <summary>Must be called on the UI thread.</summary>
     public void OnMessage(ChatMessageInfo info)
     {
+        if (Messages.Any(m => m.MessageId == info.MessageId))
+            return;
+
         var prev = Messages.Count > 0 ? Messages[^1].Info : null;
         bool showHeader = prev == null ||
                           prev.FromPeerId != info.FromPeerId ||
                           info.TimestampUnixMs - prev.TimestampUnixMs > 5 * 60 * 1000 ||
-                          prev.Attachment != null;
+                          info.ReplyToId != null;
         bool isOwn = info.FromPeerId == _client.LocalPeerId;
-        var item = new ChatMessageItem(info, isOwn, showHeader);
+        bool isMention = !isOwn && ChatMarkup.Mentions(info.Text, LocalNickname);
+
+        string? replyAuthor = null, replyText = null;
+        if (info.ReplyToId is long replyId)
+        {
+            var original = Messages.FirstOrDefault(m => m.MessageId == replyId);
+            replyAuthor = original?.Nickname ?? "…";
+            replyText = original != null ? Preview(original.Info) : "сообщение недоступно";
+        }
+
+        var item = new ChatMessageItem(this, info, isOwn, showHeader, isMention, replyAuthor, replyText);
         Messages.Add(item);
+        while (Messages.Count > MaxMessagesInView)
+            Messages.RemoveAt(0);
+
+        if (_typing.Remove(info.FromPeerId))
+            RefreshTyping();
 
         if (info.Attachment is { IsImage: true } att && att.FileSize <= AutoDownloadImageLimit)
             _ = LoadImagePreviewAsync(item, att, _roomCts.Token);
 
+        if (!isOwn && DateTime.UtcNow > _quietUntilUtc)
+        {
+            if (isMention)
+            {
+                _playSound(SoundEffect.Mention);
+                _flash();
+            }
+            else if (!_isWindowActive())
+            {
+                _playSound(SoundEffect.Message);
+                _flash();
+            }
+        }
+
         MessageAdded?.Invoke(!isOwn);
+    }
+
+    /// <summary>Edit, reaction or deletion. Must be called on the UI thread.</summary>
+    public void OnMessageUpdated(ChatMessageInfo info)
+    {
+        var item = Messages.FirstOrDefault(m => m.MessageId == info.MessageId);
+        if (item == null)
+            return;
+
+        if (info.IsDeleted)
+        {
+            Messages.Remove(item);
+            if (ReferenceEquals(_replyTarget, item) || ReferenceEquals(_editTarget, item))
+                CancelReplyOrEdit();
+            return;
+        }
+
+        item.Update(info);
+    }
+
+    public void OnPeerTyping(ushort peerId, string nickname)
+    {
+        _typing[peerId] = (nickname, DateTime.UtcNow.AddSeconds(6));
+        RefreshTyping();
+        if (!_typingTimer.IsEnabled)
+            _typingTimer.Start();
+    }
+
+    private void RefreshTyping()
+    {
+        var now = DateTime.UtcNow;
+        foreach (var id in _typing.Where(kv => kv.Value.Until < now).Select(kv => kv.Key).ToList())
+            _typing.Remove(id);
+
+        var names = _typing.Values.Select(v => v.Nick).ToList();
+        TypingText = names.Count switch
+        {
+            0 => "",
+            1 => $"{names[0]} печатает…",
+            2 => $"{names[0]} и {names[1]} печатают…",
+            _ => "Несколько человек печатают…"
+        };
+        if (names.Count == 0)
+            _typingTimer.Stop();
     }
 
     public void ResetForNewRoom()
@@ -269,12 +579,54 @@ public sealed class ChatViewModel : ObservableObject
         _roomCts = new CancellationTokenSource();
         Messages.Clear();
         Uploads.Clear();
+        _typing.Clear();
+        RefreshTyping();
+        CancelReplyOrEdit();
+        // History replayed right after joining should not chime.
+        _quietUntilUtc = DateTime.UtcNow.AddSeconds(2);
+    }
+
+    // ---------------- Composer ----------------
+
+    public void BeginReply(ChatMessageItem item)
+    {
+        EditTarget = null;
+        ReplyTarget = item;
+    }
+
+    public void BeginEdit(ChatMessageItem item)
+    {
+        if (!item.IsOwn)
+            return;
+        ReplyTarget = null;
+        EditTarget = item;
+        DraftText = item.Text;
+    }
+
+    /// <summary>Discord's ↑ in an empty box: edit your last message.</summary>
+    public bool BeginEditLast()
+    {
+        var last = Messages.LastOrDefault(m => m.IsOwn && (m.HasText || m.HasAttachment));
+        if (last == null)
+            return false;
+        BeginEdit(last);
+        return true;
+    }
+
+    public bool CancelReplyOrEdit()
+    {
+        bool had = _replyTarget != null || _editTarget != null;
+        if (_editTarget != null)
+            DraftText = "";
+        ReplyTarget = null;
+        EditTarget = null;
+        return had;
     }
 
     public async Task SendDraftAsync()
     {
         string text = DraftText.Trim();
-        if (text.Length == 0 || !CanChat)
+        if (!CanChat)
             return;
 
         if (text.Length > RoomServer.MaxChatTextLength)
@@ -283,15 +635,138 @@ public sealed class ChatViewModel : ObservableObject
             return;
         }
 
+        if (_editTarget is { } edit)
+        {
+            var target = edit;
+            EditTarget = null;
+            DraftText = "";
+            if (text != target.Text)
+            {
+                try
+                {
+                    if (text.Length == 0 && !target.HasAttachment)
+                        await _client.DeleteChatAsync(target.MessageId);
+                    else
+                        await _client.EditChatAsync(target.MessageId, text);
+                }
+                catch (Exception ex) { _setStatus($"Не удалось изменить сообщение: {ex.Message}"); }
+            }
+            return;
+        }
+
+        if (text.Length == 0)
+            return;
+
+        long? replyTo = _replyTarget?.MessageId;
         DraftText = "";
+        ReplyTarget = null;
         try
         {
-            await _client.SendChatAsync(text);
+            await _client.SendChatAsync(text, replyTo);
         }
         catch (Exception ex)
         {
             DraftText = text;
             _setStatus($"Сообщение не отправлено: {ex.Message}");
+        }
+    }
+
+    public void InsertEmoji(string emoji, int caretIndex, out int newCaret)
+    {
+        caretIndex = Math.Clamp(caretIndex, 0, DraftText.Length);
+        DraftText = DraftText.Insert(caretIndex, emoji);
+        newCaret = caretIndex + emoji.Length;
+    }
+
+    // ---------------- Message actions ----------------
+
+    public async Task DeleteAsync(ChatMessageItem item)
+    {
+        if (!item.CanDelete)
+            return;
+        var result = MessageBox.Show("Удалить сообщение? Это действие нельзя отменить.", "LanVoice",
+            MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No);
+        if (result != MessageBoxResult.Yes)
+            return;
+        try { await _client.DeleteChatAsync(item.MessageId); }
+        catch (Exception ex) { _setStatus($"Не удалось удалить: {ex.Message}"); }
+    }
+
+    public async Task ToggleReactionAsync(ChatMessageItem item, string emoji)
+    {
+        try { await _client.ToggleReactionAsync(item.MessageId, emoji); }
+        catch (Exception ex) { _setStatus($"Реакция не отправлена: {ex.Message}"); }
+    }
+
+    public void CopyText(ChatMessageItem item)
+    {
+        try
+        {
+            Clipboard.SetText(item.HasText ? item.Text : item.FileName);
+            _setStatus("Скопировано.");
+        }
+        catch (ExternalException)
+        {
+            _setStatus("Буфер обмена занят, попробуйте ещё раз.");
+        }
+    }
+
+    public void JumpTo(long? messageId)
+    {
+        var target = messageId is long id ? Messages.FirstOrDefault(m => m.MessageId == id) : null;
+        if (target == null)
+        {
+            _setStatus("Исходное сообщение уже не в истории.");
+            return;
+        }
+        ScrollToRequested?.Invoke(target);
+        target.IsHighlighted = true;
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+        timer.Tick += (_, _) => { target.IsHighlighted = false; timer.Stop(); };
+        timer.Start();
+    }
+
+    public void SaveAsSticker(ChatMessageItem item)
+    {
+        string? path = item.ImagePath ?? item.LocalPath;
+        if (path == null || !File.Exists(path))
+        {
+            _setStatus("Картинка ещё загружается.");
+            return;
+        }
+        try
+        {
+            if (Stickers.Contains(path))
+            {
+                _setStatus("Этот стикер уже есть в «Моих стикерах».");
+                return;
+            }
+            var named = Path.Combine(Path.GetDirectoryName(path)!, item.FileName);
+            Stickers.Add(File.Exists(named) ? named : path);
+            _setStatus("Стикер сохранён в «Мои стикеры».");
+        }
+        catch (Exception ex)
+        {
+            _setStatus($"Не удалось сохранить стикер: {ex.Message}");
+        }
+    }
+
+    // ---------------- Files & stickers ----------------
+
+    public async Task SendStickerAsync(StickerItem sticker)
+    {
+        if (!CanChat)
+            return;
+        long? replyTo = _replyTarget?.MessageId;
+        ReplyTarget = null;
+        try
+        {
+            await _client.UploadFileAsync(sticker.Path, null, null, _roomCts.Token, isSticker: true, replyToId: replyTo);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            _setStatus($"Стикер не отправлен: {ex.Message}");
         }
     }
 
@@ -311,12 +786,14 @@ public sealed class ChatViewModel : ObservableObject
         }
 
         // Text typed in the input box goes along with the first file, like in Discord.
-        string? caption = string.IsNullOrWhiteSpace(DraftText) ? null : DraftText.Trim();
+        string? caption = string.IsNullOrWhiteSpace(DraftText) || _editTarget != null ? null : DraftText.Trim();
         if (caption != null)
             DraftText = "";
+        long? replyTo = _replyTarget?.MessageId;
+        ReplyTarget = null;
 
         var token = _roomCts.Token;
-        var tasks = files.Select((path, i) => UploadOneAsync(path, i == 0 ? caption : null, deleteAfterUpload, token));
+        var tasks = files.Select((path, i) => UploadOneAsync(path, i == 0 ? caption : null, i == 0 ? replyTo : null, deleteAfterUpload, token));
         await Task.WhenAll(tasks);
     }
 
@@ -334,7 +811,7 @@ public sealed class ChatViewModel : ObservableObject
         await SendFilesAsync([path], deleteAfterUpload: true);
     }
 
-    private async Task UploadOneAsync(string path, string? caption, bool deleteAfterUpload, CancellationToken ct)
+    private async Task UploadOneAsync(string path, string? caption, long? replyTo, bool deleteAfterUpload, CancellationToken ct)
     {
         var info = new FileInfo(path);
         var item = new UploadItem(info.Name, info.Length);
@@ -354,7 +831,7 @@ public sealed class ChatViewModel : ObservableObject
                     item.Progress = p * 100;
                     item.StatusText = $"{p * 100:0}%";
                 });
-                await _client.UploadFileAsync(path, caption, progress, ct);
+                await _client.UploadFileAsync(path, caption, progress, ct, replyToId: replyTo);
             }
             finally
             {
@@ -402,16 +879,16 @@ public sealed class ChatViewModel : ObservableObject
                 await _client.DownloadFileAsync(att.FileId, path, progress, ct);
             }
 
-            var bitmap = await Task.Run(() => DecodePreview(path), ct);
-            item.CachePath = path; // preview copy in %TEMP%; "Сохранить" copies it to Downloads
-            item.ImagePreview = bitmap;
+            // Make sure WPF can decode it (e.g. WebP without the Windows codec) before showing it inline.
+            await Task.Run(() => AnimatedImage.LoadStatic(path), ct);
+            item.ImagePath = path;
         }
         catch (OperationCanceledException)
         {
         }
         catch
         {
-            // Not decodable (e.g. no WebP codec) or download failed: the file card stays as fallback.
+            // Not decodable or download failed: the file card stays as fallback.
         }
         finally
         {
@@ -420,25 +897,7 @@ public sealed class ChatViewModel : ObservableObject
         }
     }
 
-    private static BitmapSource? DecodePreview(string path)
-    {
-        using var fs = File.OpenRead(path);
-        var decoder = BitmapDecoder.Create(fs, BitmapCreateOptions.IgnoreColorProfile | BitmapCreateOptions.DelayCreation, BitmapCacheOption.None);
-        int width = decoder.Frames[0].PixelWidth;
-
-        var bmp = new BitmapImage();
-        bmp.BeginInit();
-        bmp.CacheOption = BitmapCacheOption.OnLoad;
-        bmp.CreateOptions = BitmapCreateOptions.IgnoreColorProfile;
-        bmp.UriSource = new Uri(path);
-        if (width > 900)
-            bmp.DecodePixelWidth = 900;
-        bmp.EndInit();
-        bmp.Freeze();
-        return bmp;
-    }
-
-    private async Task DownloadAsync(ChatMessageItem item)
+    public async Task DownloadAsync(ChatMessageItem item)
     {
         if (item.Attachment is not { } att || item.IsTransferring)
             return;
@@ -449,9 +908,9 @@ public sealed class ChatViewModel : ObservableObject
         item.TransferText = "Скачивание…";
         try
         {
-            if (item.CachePath != null && File.Exists(item.CachePath))
+            if (item.ImagePath != null && File.Exists(item.ImagePath))
             {
-                await Task.Run(() => File.Copy(item.CachePath, target));
+                await Task.Run(() => File.Copy(item.ImagePath, target));
             }
             else
             {
@@ -481,19 +940,9 @@ public sealed class ChatViewModel : ObservableObject
         }
     }
 
-    private async Task SaveImageCopyAsync(ChatMessageItem item)
+    public void Open(ChatMessageItem item)
     {
-        if (item.LocalPath != null)
-        {
-            ShowInFolder(item);
-            return;
-        }
-        await DownloadAsync(item);
-    }
-
-    private void Open(ChatMessageItem item)
-    {
-        string? path = item.LocalPath ?? item.CachePath;
+        string? path = item.LocalPath ?? item.ImagePath;
         if (path == null || !File.Exists(path))
         {
             _ = DownloadAsync(item);
@@ -510,7 +959,7 @@ public sealed class ChatViewModel : ObservableObject
         }
     }
 
-    private void ShowInFolder(ChatMessageItem item)
+    public void ShowInFolder(ChatMessageItem item)
     {
         string? path = item.LocalPath;
         if (path == null || !File.Exists(path))
@@ -524,6 +973,15 @@ public sealed class ChatViewModel : ObservableObject
         {
             _setStatus($"Не удалось открыть папку: {ex.Message}");
         }
+    }
+
+    private static string Preview(ChatMessageInfo info)
+    {
+        if (!string.IsNullOrEmpty(info.Text))
+            return ChatMarkup.ToPlainText(info.Text, 80);
+        if (info.Attachment is { } a)
+            return a.IsSticker ? "[стикер]" : a.IsImage ? "[картинка]" : $"[файл] {a.FileName}";
+        return "";
     }
 
     /// <summary>

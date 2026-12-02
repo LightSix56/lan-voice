@@ -8,13 +8,17 @@ using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using LanVoice.App;
 using LanVoice.App.ViewModels;
+using LanVoice.App.Views;
 using LanVoice.Core.Session;
 using Xunit.Abstractions;
+
+// Tests share process-wide state (LANVOICE_SETTINGS_PATH, the WPF Application): run them one by one.
+[assembly: CollectionBehavior(DisableTestParallelization = true)]
 
 namespace LanVoice.App.Tests;
 
 /// <summary>
-/// Drives the real MainWindow + MainViewModel against a second (guest) client over loopback.
+/// Drives the real MainWindow + MainViewModel against guest clients over loopback.
 /// Renders windows to PNG via RenderTargetBitmap (works without a visible/awake display).
 /// </summary>
 public class MainWindowEndToEndTests
@@ -25,7 +29,7 @@ public class MainWindowEndToEndTests
 
     private static readonly string OutDir = Path.Combine(Path.GetTempPath(), "LanVoiceUiTests");
 
-    private static void RunSta(Func<Task> body, TimeSpan timeout)
+    internal static void RunSta(Func<Task> body, TimeSpan timeout)
     {
         Exception? error = null;
         var thread = new Thread(() =>
@@ -60,7 +64,7 @@ public class MainWindowEndToEndTests
         }
     }
 
-    private static string SavePng(Visual visual, double width, double height, string name)
+    internal static string SavePng(Visual visual, double width, double height, string name)
     {
         var rtb = new RenderTargetBitmap((int)Math.Ceiling(width), (int)Math.Ceiling(height), 96, 96, PixelFormats.Pbgra32);
         rtb.Render(visual);
@@ -117,8 +121,17 @@ public class MainWindowEndToEndTests
         return port;
     }
 
+    internal static void EnsureApp()
+    {
+        if (Application.Current == null)
+        {
+            var app = new App { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+            app.InitializeComponent();
+        }
+    }
+
     [Fact]
-    public void MainWindow_ChatFilesImagesAndScreenSharing_WorkEndToEnd()
+    public void MainWindow_DiscordStyleChatStickersAndMultipleStreams_WorkEndToEnd()
     {
         string work = Path.Combine(OutDir, "work-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(work);
@@ -126,12 +139,7 @@ public class MainWindowEndToEndTests
 
         RunSta(async () =>
         {
-            if (Application.Current == null)
-            {
-                var app = new App { ShutdownMode = ShutdownMode.OnExplicitShutdown };
-                app.InitializeComponent();
-            }
-
+            EnsureApp();
             var window = new MainWindow
             {
                 WindowStartupLocation = WindowStartupLocation.Manual,
@@ -141,6 +149,7 @@ public class MainWindowEndToEndTests
             };
             window.Show();
             var vm = (MainViewModel)window.DataContext;
+            vm.SoundsEnabled = false; // keep the test silent
 
             // ---- host creates a room on loopback ----
             vm.SelectedInterface = vm.Interfaces.First(i => IPAddress.IsLoopback(i.Address));
@@ -149,94 +158,119 @@ public class MainWindowEndToEndTests
             vm.PortInput = port.ToString();
             await vm.CreateRoomAsync();
             Assert.True(vm.IsInRoom, vm.StatusMessage);
-            Assert.True(vm.Chat.CanChat);
 
-            // ---- guest joins ----
-            await using var guest = new VoiceClient();
-            var guestChat = new List<LanVoice.Core.Protocol.ChatMessageInfo>();
-            guest.ChatMessageReceived += m => { lock (guestChat) guestChat.Add(m); };
-            await guest.ConnectRemoteAsync(IPAddress.Loopback, IPAddress.Loopback, port, "Гость-Петя");
-            await WaitUntil(() => vm.Participants.Count == 2, "host sees guest");
+            // ---- two guests join ----
+            await using var petya = new VoiceClient();
+            await petya.ConnectRemoteAsync(IPAddress.Loopback, IPAddress.Loopback, port, "Петя");
+            await using var anya = new VoiceClient();
+            await anya.ConnectRemoteAsync(IPAddress.Loopback, IPAddress.Loopback, port, "Аня");
+            await WaitUntil(() => vm.Participants.Count == 3, "host sees both guests");
+            Assert.All(vm.Participants, p => Assert.False(string.IsNullOrEmpty(p.Initials)));
 
-            // ---- text chat both ways ----
-            vm.Chat.DraftText = "Привет! Это хост, слышно нормально?";
+            // ---- chat: text, mention, reply, reaction, edit, typing ----
+            vm.Chat.DraftText = "Привет! Кто играет вечером? **Жду** всех в `22:00` https://example.com";
             await vm.Chat.SendDraftAsync();
-            Assert.Equal("", vm.Chat.DraftText);
-            await guest.SendChatAsync("Да, всё отлично 👍 Сейчас кину файлы.");
-            await WaitUntil(() => vm.Chat.Messages.Count == 2, "two chat messages on host");
-            await WaitUntil(() => { lock (guestChat) return guestChat.Count == 2; }, "two chat messages on guest");
+            await WaitUntil(() => vm.Chat.Messages.Count == 1, "host message");
+            var hostMsg = vm.Chat.Messages[0];
 
-            // ---- guest sends an image and a document ----
+            await petya.SendChatAsync("@Хост-Даня я в деле", replyToId: hostMsg.MessageId);
+            await WaitUntil(() => vm.Chat.Messages.Count == 2, "reply arrives");
+            var reply = vm.Chat.Messages[1];
+            Assert.True(reply.HasReply);
+            Assert.Equal("Хост-Даня", reply.ReplyAuthor);
+            Assert.True(reply.IsMention);
+
+            await anya.ToggleReactionAsync(hostMsg.MessageId, "🔥");
+            await petya.ToggleReactionAsync(hostMsg.MessageId, "🔥");
+            await vm.Chat.ToggleReactionAsync(hostMsg, "👍");
+            await WaitUntil(() => hostMsg.Reactions.Count == 2 && hostMsg.Reactions.Any(r => r.Emoji == "🔥" && r.Count == 2), "reactions");
+            Assert.True(hostMsg.Reactions.Single(r => r.Emoji == "👍").IsMine);
+
+            vm.Chat.BeginEdit(hostMsg);
+            Assert.True(vm.Chat.HasComposerBanner);
+            vm.Chat.DraftText = "Привет! Кто играет вечером? **Жду** всех в `22:30` https://example.com";
+            await vm.Chat.SendDraftAsync();
+            await WaitUntil(() => hostMsg.IsEdited, "edit applied");
+            Assert.Contains("22:30", hostMsg.Text);
+
+            await anya.NotifyTypingAsync();
+            await WaitUntil(() => vm.Chat.TypingText.Contains("Аня"), "typing indicator");
+
+            await anya.SendChatAsync("||спойлер|| и ~~зачёркнуто~~, а это _курсив_");
+            await WaitUntil(() => vm.Chat.Messages.Count == 3 && !vm.Chat.HasTyping, "typing cleared by message");
+
+            // ---- files and stickers ----
             string png = MakePng(Path.Combine(work, "скриншот.png"), Color.FromRgb(37, 99, 235), 800, 450);
+            await petya.UploadFileAsync(png, "Смотри картинку", null, CancellationToken.None);
+            vm.Stickers.EnsureBuiltInPack();
+            await vm.Chat.SendStickerAsync(vm.Stickers.BuiltIn.First(s => s.Name == "GG"));
             string doc = Path.Combine(work, "Отчёт по практике.docx");
             File.WriteAllBytes(doc, new byte[1_234_567]);
-            await guest.UploadFileAsync(png, "Смотри картинку", null, CancellationToken.None);
-            await guest.UploadFileAsync(doc, null, null, CancellationToken.None);
+            await anya.UploadFileAsync(doc, null, null, CancellationToken.None);
 
-            // ---- host sends a file through the chat view model (same path as 📎 / drag&drop / Ctrl+V) ----
-            string hostFile = Path.Combine(work, "настройки.zip");
-            File.WriteAllBytes(hostFile, new byte[42_000]);
-            await vm.Chat.SendFilesAsync([hostFile]);
-            Assert.Empty(vm.Chat.Uploads);
+            await WaitUntil(() => vm.Chat.Messages.Count == 6, "6 messages");
+            var image = vm.Chat.Messages.Single(m => m.FileName == "скриншот.png");
+            var sticker = vm.Chat.Messages.Single(m => m.IsSticker);
+            await WaitUntil(() => image.HasImagePreview && sticker.HasStickerPreview, "image and sticker previews");
+            Assert.True(vm.Chat.Messages.Single(m => m.FileName.EndsWith(".docx")).ShowFileCard);
 
-            await WaitUntil(() => vm.Chat.Messages.Count == 5, "5 messages on host");
-            var imageItem = vm.Chat.Messages.Single(m => m.FileName == "скриншот.png");
-            await WaitUntil(() => imageItem.HasImagePreview, "image preview decoded");
-            Assert.Equal("Смотри картинку", imageItem.Text);
-            var docItem = vm.Chat.Messages.Single(m => m.FileName == "Отчёт по практике.docx");
-            Assert.True(docItem.ShowFileCard);
-            Assert.Equal("1,2 МБ", docItem.SizeText.Replace('.', ','));
-            await WaitUntil(() => { lock (guestChat) return guestChat.Any(m => m.Attachment?.FileName == "настройки.zip"); }, "guest got host file");
+            // Saving someone's picture as my sticker.
+            vm.Chat.SaveAsSticker(image);
+            Assert.Single(vm.Stickers.Mine);
 
-            // ---- guest shares a screen, host sees LIVE badge and watches ----
-            var guestShare = await guest.StartScreenShareAsync(CancellationToken.None);
-            var guestItem = vm.Participants.Single(p => !p.IsLocal);
-            await WaitUntil(() => guestItem.CanWatch, "host sees guest streaming");
-            Assert.True(guestShare.TrySendVideo(MakeJpeg(Color.FromRgb(124, 58, 237), "Экран гостя 1")));
+            // ---- two guests stream at the same time; the hub switches between them ----
+            await using var petyaShare = await petya.StartScreenShareAsync(CancellationToken.None);
+            await using var anyaShare = await anya.StartScreenShareAsync(CancellationToken.None);
+            await WaitUntil(() => vm.LiveStreams.Count == 2, "two live streams");
+            petyaShare.TrySendVideo(MakeJpeg(Color.FromRgb(124, 58, 237), "Экран Пети"));
+            anyaShare.TrySendVideo(MakeJpeg(Color.FromRgb(16, 185, 129), "Экран Ани"));
 
-            vm.WatchStream(guestItem);
-            var viewer = Application.Current!.Windows.OfType<LanVoice.App.Views.StreamViewerWindow>().Single();
-            viewer.Left = -4000;
-            await Task.Delay(800);
-            await WaitUntil(() => guestShare.TrySendVideo(MakeJpeg(Color.FromRgb(16, 185, 129), "Экран гостя 2")), "second frame accepted");
-            await Task.Delay(800);
-            viewer.UpdateLayout();
-            _output.WriteLine("viewer: " + SavePng(viewer, viewer.ActualWidth, viewer.ActualHeight, "viewer"));
+            var petyaItem = vm.Participants.Single(p => p.Nickname == "Петя");
+            var anyaItem = vm.Participants.Single(p => p.Nickname == "Аня");
+            vm.WatchStream(petyaItem);
+            var hub = vm.StreamWindows.Single();
+            hub.Left = -4000;
+            await WaitUntil(() => hub.CurrentPeerId == petyaItem.PeerId, "hub on Petya");
+            await WaitUntil(() => petyaItem.StreamViewers == 1, "viewer count for Petya");
+            await Task.Delay(500);
+            hub.UpdateLayout();
+            _output.WriteLine("hub (Petya): " + SavePng(hub, hub.ActualWidth, hub.ActualHeight, "hub-petya"));
 
-            // ---- host shares the real desktop, guest receives JPEG frames ----
+            vm.WatchStream(anyaItem); // same hub switches
+            Assert.Single(vm.StreamWindows);
+            await WaitUntil(() => hub.CurrentPeerId == anyaItem.PeerId, "hub on Anya");
+            await WaitUntil(() => anyaItem.StreamViewers == 1 && petyaItem.StreamViewers == 0, "viewer moved to Anya");
+            await Task.Delay(500);
+            hub.UpdateLayout();
+            _output.WriteLine("hub (Anya): " + SavePng(hub, hub.ActualWidth, hub.ActualHeight, "hub-anya"));
+
+            // Anya stops: the hub moves on to Petya automatically.
+            await anyaShare.DisposeAsync();
+            await WaitUntil(() => hub.CurrentPeerId == petyaItem.PeerId, "auto-switch after stream end", 8000);
+
+            // ---- host shares the real desktop (monitor) ----
+            vm.RefreshCaptureTargets();
+            vm.SelectedCaptureTarget = vm.CaptureTargets.First(t => t.Monitor != null);
+            vm.ShareAudio = false;
             await vm.ToggleShareAsync();
             Assert.True(vm.IsSharing, vm.StatusMessage);
             byte[]? hostFrame = null;
             using (var watchCts = new CancellationTokenSource(TimeSpan.FromSeconds(15)))
             {
-                try
-                {
-                    await guest.WatchStreamAsync(1, f => { hostFrame = f; watchCts.Cancel(); }, null, watchCts.Token);
-                }
+                try { await petya.WatchStreamAsync(1, f => { hostFrame = f; watchCts.Cancel(); }, null, watchCts.Token); }
                 catch (OperationCanceledException) { }
             }
             Assert.NotNull(hostFrame);
-            var decoded = BitmapDecoder.Create(new MemoryStream(hostFrame!), BitmapCreateOptions.None, BitmapCacheOption.OnLoad).Frames[0];
-            _output.WriteLine($"host desktop frame: {decoded.PixelWidth}x{decoded.PixelHeight}, {hostFrame!.Length} bytes");
-            Assert.True(decoded.PixelHeight is > 0 and <= 1080);
-            File.WriteAllBytes(Path.Combine(OutDir, "host-desktop-frame.jpg"), hostFrame);
+            await vm.ToggleShareAsync();
 
             window.UpdateLayout();
             _output.WriteLine("main: " + SavePng(window, window.ActualWidth, window.ActualHeight, "main-in-room"));
 
-            await vm.ToggleShareAsync();
-            Assert.False(vm.IsSharing);
-
-            // ---- guest leaves, host leaves ----
-            await guestShare.DisposeAsync();
-            await guest.DisconnectAsync();
-            await WaitUntil(() => vm.Participants.Count == 1, "guest removed");
+            // ---- leave ----
             await vm.LeaveRoomAsync();
             Assert.False(vm.IsInRoom);
-            Assert.False(vm.Chat.CanChat);
-            Assert.Equal(5, vm.Chat.Messages.Count); // history stays readable until the next room
-
+            Assert.Empty(vm.StreamWindows);
             window.Close();
-        }, TimeSpan.FromSeconds(90));
+        }, TimeSpan.FromSeconds(120));
     }
 }

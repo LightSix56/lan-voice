@@ -116,6 +116,30 @@ public sealed partial class VoiceClient : IAsyncDisposable
     private string _localNickname = "Я";
     private bool _localIsHost;
     private bool _encoderDisposed;
+    private volatile bool _pushToTalkEnabled;
+    private volatile bool _pushToTalkPressed;
+    private int _pttTailFrames;
+
+    /// <summary>Frames (20 ms each) still transmitted after the push-to-talk key is released.</summary>
+    public const int PushToTalkReleaseTailFrames = 10;
+
+    /// <summary>When true the microphone is sent only while <see cref="PushToTalkPressed"/> is set (VAD is bypassed).</summary>
+    public bool PushToTalkEnabled
+    {
+        get => _pushToTalkEnabled;
+        set => _pushToTalkEnabled = value;
+    }
+
+    public bool PushToTalkPressed
+    {
+        get => _pushToTalkPressed;
+        set
+        {
+            if (_pushToTalkPressed && !value)
+                Volatile.Write(ref _pttTailFrames, PushToTalkReleaseTailFrames);
+            _pushToTalkPressed = value;
+        }
+    }
 
     public event Action? ParticipantsChanged;
     public event Action<int>? RttUpdated;
@@ -331,7 +355,20 @@ public sealed partial class VoiceClient : IAsyncDisposable
             return;
         }
 
-        bool active = _vad.ProcessFrame(mono48kSamples);
+        bool active;
+        if (_pushToTalkEnabled)
+        {
+            active = _pushToTalkPressed;
+            if (!active && Volatile.Read(ref _pttTailFrames) > 0)
+            {
+                Interlocked.Decrement(ref _pttTailFrames);
+                active = true;
+            }
+        }
+        else
+        {
+            active = _vad.ProcessFrame(mono48kSamples);
+        }
         _isLocalSpeaking = active;
         if (!active)
             return;

@@ -3,20 +3,20 @@ using LanVoice.Core.Session;
 
 namespace LanVoice.App.Sharing;
 
-/// <summary>Captures a monitor at a fixed rate and pushes JPEG frames into a screen-share session.</summary>
+/// <summary>Captures a monitor or window at a fixed rate and pushes JPEG pictures into a screen-share session.</summary>
 public sealed class ScreenShareController : IAsyncDisposable
 {
     private readonly IScreenShareSession _session;
-    private readonly MonitorItem _monitor;
+    private readonly CaptureTarget _target;
     private readonly SharePreset _preset;
     private readonly Action<string> _onError;
     private readonly Thread _thread;
     private volatile bool _stop;
 
-    public ScreenShareController(IScreenShareSession session, MonitorItem monitor, SharePreset preset, Action<string> onError)
+    public ScreenShareController(IScreenShareSession session, CaptureTarget target, SharePreset preset, Action<string> onError)
     {
         _session = session;
-        _monitor = monitor;
+        _target = target;
         _preset = preset;
         _onError = onError;
         _thread = new Thread(CaptureLoop)
@@ -28,6 +28,7 @@ public sealed class ScreenShareController : IAsyncDisposable
     }
 
     public IScreenShareSession Session => _session;
+    public CaptureTarget Target => _target;
 
     public void Start() => _thread.Start();
 
@@ -35,10 +36,9 @@ public sealed class ScreenShareController : IAsyncDisposable
     {
         try
         {
-            using var capturer = new ScreenCapturer(_monitor);
-            byte[] current = new byte[capturer.BufferSize];
-            byte[] latest = new byte[capturer.BufferSize];
-            bool hasLatest = false;
+            using var source = _target.CreateSource();
+            byte[] latest = [];
+            int latestWidth = 0, latestHeight = 0, latestStride = 0;
             bool dirty = false;
             var interval = TimeSpan.FromMilliseconds(1000.0 / Math.Max(1, _preset.Fps));
             var sw = new Stopwatch();
@@ -47,20 +47,32 @@ public sealed class ScreenShareController : IAsyncDisposable
             {
                 sw.Restart();
 
-                if (capturer.CaptureInto(current))
+                if (!source.IsAlive)
                 {
-                    // A static screen costs nothing: only changed frames are encoded and sent.
-                    if (!hasLatest || !current.AsSpan().SequenceEqual(latest))
+                    _onError("Трансляция остановлена: окно закрыто.");
+                    return;
+                }
+
+                if (source.Capture())
+                {
+                    int bytes = source.PixelBytes;
+                    var pixels = source.Pixels.AsSpan(0, bytes);
+                    // A static screen costs nothing: only changed pictures are encoded and sent.
+                    if (source.Width != latestWidth || source.Height != latestHeight || !pixels.SequenceEqual(latest))
                     {
-                        (current, latest) = (latest, current);
-                        hasLatest = true;
+                        if (latest.Length != bytes)
+                            latest = new byte[bytes];
+                        pixels.CopyTo(latest);
+                        latestWidth = source.Width;
+                        latestHeight = source.Height;
+                        latestStride = source.Stride;
                         dirty = true;
                     }
                 }
 
                 if (dirty && _session.IsReadyForVideo)
                 {
-                    byte[] jpeg = FrameEncoder.EncodeJpeg(latest, capturer.Width, capturer.Height, capturer.Stride, _preset.MaxHeight, _preset.JpegQuality);
+                    byte[] jpeg = FrameEncoder.EncodeJpeg(latest, latestWidth, latestHeight, latestStride, _preset.MaxHeight, _preset.JpegQuality);
                     if (_session.TrySendVideo(jpeg))
                         dirty = false;
                 }

@@ -31,6 +31,9 @@ public sealed partial class RoomServer
         public bool IsEnded => _ended;
         public int ViewerCount => _subscribers.Count;
 
+        /// <summary>Serializes viewer-count broadcasts so a stale count never overtakes a newer one.</summary>
+        public SemaphoreSlim BroadcastLock { get; } = new(1, 1);
+
         public void Publish(byte[] frame)
         {
             if (!MediaFrame.TryGetKind(frame, out var kind))
@@ -377,12 +380,7 @@ public sealed partial class RoomServer
             return null;
 
         StreamRelay? relay = null;
-        relay = new StreamRelay(viewers =>
-        {
-            peer.StreamViewers = viewers;
-            if (relay is { IsEnded: false } && _streams.TryGetValue(publisherId, out var current) && ReferenceEquals(current, relay))
-                _ = BroadcastControlAsync(ControlMessage.CreatePeerStreamChanged(publisherId, true, viewers), excludePeerId: 0);
-        });
+        relay = new StreamRelay(_count => { if (relay != null) _ = BroadcastViewerCountAsync(publisherId, peer, relay); });
 
         if (!_streams.TryAdd(publisherId, relay))
             return null;
@@ -391,6 +389,27 @@ public sealed partial class RoomServer
         peer.IsStreaming = true;
         _ = BroadcastControlAsync(ControlMessage.CreatePeerStreamChanged(publisherId, true), excludePeerId: 0);
         return relay;
+    }
+
+    private async Task BroadcastViewerCountAsync(ushort publisherId, ConnectedPeer peer, StreamRelay relay)
+    {
+        await relay.BroadcastLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (relay.IsEnded || !_streams.TryGetValue(publisherId, out var current) || !ReferenceEquals(current, relay))
+                return;
+
+            // Read the count now, not when the change happened: the last broadcast always carries the latest value.
+            int viewers = relay.ViewerCount;
+            if (viewers == peer.StreamViewers)
+                return;
+            peer.StreamViewers = viewers;
+            await BroadcastControlAsync(ControlMessage.CreatePeerStreamChanged(publisherId, true, viewers), excludePeerId: 0).ConfigureAwait(false);
+        }
+        finally
+        {
+            relay.BroadcastLock.Release();
+        }
     }
 
     private void StopStreamRelay(ushort publisherId, StreamRelay relay)

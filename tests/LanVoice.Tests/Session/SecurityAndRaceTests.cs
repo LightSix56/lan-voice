@@ -161,7 +161,11 @@ public class SecurityAndRaceTests
                 }));
                 foreach (var c in clients)
                     await c.DisposeAsync();
-                await Task.Delay(100);
+
+                // Wait until the server has released every slot before the next round.
+                var deadline = DateTime.UtcNow.AddSeconds(5);
+                while (host.GetParticipants().Count > 1 && DateTime.UtcNow < deadline)
+                    await Task.Delay(20);
             }
         }
         finally

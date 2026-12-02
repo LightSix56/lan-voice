@@ -12,6 +12,12 @@ public sealed class AppSettings
     public string? OutputDeviceId { get; set; }
     public int VadThresholdPercent { get; set; } = 15;
     public int SharePresetIndex { get; set; }
+    public bool ShareAudio { get; set; } = true;
+    public double StreamVolumePercent { get; set; } = 100;
+    public bool NoiseSuppression { get; set; }
+    public bool SoundsEnabled { get; set; } = true;
+    public bool PushToTalk { get; set; }
+    public int PushToTalkKey { get; set; } = 0x56; // V
 }
 
 public static class AppSettingsStore

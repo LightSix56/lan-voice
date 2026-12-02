@@ -5,9 +5,12 @@ using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Media;
 using System.Windows.Threading;
 using LanVoice.App.Audio;
+using LanVoice.App.Input;
 using LanVoice.App.Sharing;
+using LanVoice.App.Stickers;
 using LanVoice.App.Views;
 using LanVoice.Core.Audio;
 using LanVoice.Core.Network;
@@ -20,9 +23,11 @@ public sealed class ParticipantViewItem : INotifyPropertyChanged
 {
     private readonly Action<ushort, float> _onVolumeChanged;
     private float _volumePercent;
+    private float _volumeBeforeMute = 100f;
     private bool _isSpeaking;
     private bool _isMuted;
     private bool _isStreaming;
+    private int _streamViewers;
 
     public ParticipantViewItem(ParticipantSnapshot snapshot, bool isLocal, Action<ushort, float> onVolumeChanged)
     {
@@ -33,16 +38,21 @@ public sealed class ParticipantViewItem : INotifyPropertyChanged
         _isMuted = snapshot.IsMuted;
         _isSpeaking = snapshot.IsSpeaking;
         _isStreaming = snapshot.IsStreaming;
+        _streamViewers = snapshot.StreamViewers;
         _volumePercent = snapshot.Volume * 100f;
         _onVolumeChanged = onVolumeChanged;
+        Initials = Palette.Initials(Nickname);
+        AvatarBrush = Palette.ForPeer(PeerId);
     }
 
     public ushort PeerId { get; }
     public string Nickname { get; }
     public bool IsHost { get; }
     public bool IsLocal { get; }
+    public string Initials { get; }
+    public Brush AvatarBrush { get; }
     public bool CanAdjustVolume => !IsLocal;
-    public string RoleLabel => IsLocal ? "(Вы)" : IsHost ? "(Хост)" : "";
+    public string RoleLabel => IsLocal ? "(Вы)" : IsHost ? "👑" : "";
 
     public bool IsSpeaking
     {
@@ -66,10 +76,26 @@ public sealed class ParticipantViewItem : INotifyPropertyChanged
                 _isStreaming = value;
                 OnPropertyChanged();
                 OnPropertyChanged(nameof(CanWatch));
+                OnPropertyChanged(nameof(ViewersText));
             }
         }
     }
 
+    public int StreamViewers
+    {
+        get => _streamViewers;
+        set
+        {
+            if (_streamViewers != value)
+            {
+                _streamViewers = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(ViewersText));
+            }
+        }
+    }
+
+    public string ViewersText => _isStreaming && _streamViewers > 0 ? $"👁 {_streamViewers}" : "";
     public bool CanWatch => _isStreaming && !IsLocal;
 
     public float VolumePercent
@@ -84,7 +110,24 @@ public sealed class ParticipantViewItem : INotifyPropertyChanged
                 _onVolumeChanged(PeerId, clamped / 100f);
                 OnPropertyChanged();
                 OnPropertyChanged(nameof(VolumeLabel));
+                OnPropertyChanged(nameof(IsLocallyMuted));
             }
+        }
+    }
+
+    public bool IsLocallyMuted => _volumePercent < 0.5f;
+
+    /// <summary>Discord's "mute this user for me".</summary>
+    public void ToggleLocalMute()
+    {
+        if (IsLocallyMuted)
+        {
+            VolumePercent = _volumeBeforeMute > 0.5f ? _volumeBeforeMute : 100f;
+        }
+        else
+        {
+            _volumeBeforeMute = _volumePercent;
+            VolumePercent = 0;
         }
     }
 
@@ -107,6 +150,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private readonly VoiceClient _voiceClient = new();
     private readonly WasapiAudioEngine _audioEngine;
     private readonly SemaphoreSlim _roomLock = new(1, 1);
+    private readonly List<StreamHubWindow> _hubs = [];
+    private readonly HashSet<ushort> _knownPeers = [];
+    private bool _participantsPrimed;
     private RoomServer? _roomServer;
     private int _disposed;
 
@@ -128,23 +174,30 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private int _vadThresholdPercent;
     private bool _isMuted;
     private bool _isDeafened;
-    private MonitorItem? _selectedMonitor;
+
+    private CaptureTarget? _selectedCaptureTarget;
     private SharePreset _selectedPreset;
     private ScreenShareController? _shareController;
+    private StreamAudioCapture? _shareAudio;
     private bool _isShareBusy;
-    private readonly Dictionary<ushort, StreamViewerWindow> _viewers = new();
+
+    private PushToTalkHook? _pttHook;
+    private bool _isCapturingPttKey;
 
     public MainViewModel(Dispatcher dispatcher)
     {
         _dispatcher = dispatcher;
         _settings = AppSettingsStore.Load();
-        Chat = new ChatViewModel(_voiceClient, dispatcher, msg => StatusMessage = msg);
+        Stickers = new StickerLibrary();
+        Chat = new ChatViewModel(_voiceClient, dispatcher, msg => StatusMessage = msg, Stickers,
+            sfx => PlaySound(sfx), () => IsWindowActive(), () => FlashWindow());
         _selectedPreset = ScreenCatalog.Presets[Math.Clamp(_settings.SharePresetIndex, 0, ScreenCatalog.Presets.Count - 1)];
         _nickname = _settings.Nickname;
         _hostAddressInput = _settings.LastHostAddress;
         _portInput = _settings.Port.ToString();
         _vadThresholdPercent = Math.Clamp(_settings.VadThresholdPercent, 0, 100);
         _voiceClient.VadThresholdPercent = _vadThresholdPercent;
+        Chat.LocalNickname = _nickname;
 
         // Settings are written once typing/dragging pauses, not on every keystroke or slider tick.
         _saveTimer = new DispatcherTimer(DispatcherPriority.Background, dispatcher) { Interval = TimeSpan.FromMilliseconds(500) };
@@ -160,6 +213,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         _voiceClient.ParticipantsChanged += () => _dispatcher.BeginInvoke(RefreshParticipants);
         _voiceClient.RttUpdated += rtt => _dispatcher.BeginInvoke(() => UpdateRoomBanner(rtt));
         _voiceClient.ChatMessageReceived += msg => _dispatcher.BeginInvoke(() => Chat.OnMessage(msg));
+        _voiceClient.ChatMessageUpdated += msg => _dispatcher.BeginInvoke(() => Chat.OnMessageUpdated(msg));
+        _voiceClient.PeerTyping += (id, nick) => _dispatcher.BeginInvoke(() => Chat.OnPeerTyping(id, nick));
         _voiceClient.Disconnected += reason => _ = _dispatcher.InvokeAsync(async () => await HandleUnexpectedDisconnectAsync(reason));
 
         _audioEngine = new WasapiAudioEngine(
@@ -167,13 +222,18 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             frame => _voiceClient.ReadMixedOutputFrame(frame),
             err => _dispatcher.BeginInvoke(() => StatusMessage = err),
             isInput => _dispatcher.BeginInvoke(() => ScheduleAudioRestart(isInput)));
+        _audioEngine.NoiseSuppressionEnabled = _settings.NoiseSuppression;
+        _audioEngine.Sfx.Enabled = _settings.SoundsEnabled;
 
         RefreshInterfaces();
         RefreshAudioDevices();
-        RefreshMonitors();
+        RefreshCaptureTargets();
 
         _audioEngine.StartInput(_selectedInputDevice?.Id);
         _audioEngine.StartOutput(_selectedOutputDevice?.Id);
+
+        if (_settings.PushToTalk)
+            EnablePushToTalk(true);
 
         _uiTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
         _uiTimer.Tick += (_, _) =>
@@ -185,48 +245,26 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         _uiTimer.Start();
     }
 
+    /// <summary>Set by the window: whether it is the foreground window (for message chimes).</summary>
+    public Func<bool> IsWindowActive { get; set; } = () => true;
+
+    /// <summary>Set by the window: flashes the taskbar button.</summary>
+    public Action FlashWindow { get; set; } = () => { };
+
     public ObservableCollection<NetworkEndpointOption> Interfaces { get; } = [];
     public ObservableCollection<AudioDeviceItem> InputDevices { get; } = [];
     public ObservableCollection<AudioDeviceItem> OutputDevices { get; } = [];
     public ObservableCollection<ParticipantViewItem> Participants { get; } = [];
-    public ObservableCollection<MonitorItem> Monitors { get; } = [];
+    public ObservableCollection<ParticipantViewItem> LiveStreams { get; } = [];
+    public ObservableCollection<CaptureTarget> CaptureTargets { get; } = [];
     public IReadOnlyList<SharePreset> SharePresets => ScreenCatalog.Presets;
     public ChatViewModel Chat { get; }
+    public StickerLibrary Stickers { get; }
+    public VoiceClient Client => _voiceClient;
+    public IReadOnlyList<StreamHubWindow> StreamWindows => _hubs;
+    public string? OutputDeviceId => _selectedOutputDevice?.Id;
 
-    public MonitorItem? SelectedMonitor
-    {
-        get => _selectedMonitor;
-        set { _selectedMonitor = value; OnPropertyChanged(); }
-    }
-
-    public SharePreset SelectedPreset
-    {
-        get => _selectedPreset;
-        set
-        {
-            if (value == null) return;
-            _selectedPreset = value;
-            int index = ScreenCatalog.Presets.ToList().IndexOf(value);
-            if (index >= 0)
-            {
-                _settings.SharePresetIndex = index;
-                SaveSettings();
-            }
-            OnPropertyChanged();
-        }
-    }
-
-    public bool IsSharing => _shareController != null;
-    public bool IsNotSharing => _shareController == null;
-    public string ShareButtonText => IsSharing ? "Остановить трансляцию" : "Начать трансляцию";
-
-    public bool IsShareBusy
-    {
-        get => _isShareBusy;
-        private set { _isShareBusy = value; OnPropertyChanged(); OnPropertyChanged(nameof(IsShareEnabled)); }
-    }
-
-    public bool IsShareEnabled => !_isShareBusy;
+    // ---------------- Basic properties ----------------
 
     public NetworkEndpointOption? SelectedInterface
     {
@@ -265,7 +303,14 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public string Nickname
     {
         get => _nickname;
-        set { _nickname = value; _settings.Nickname = value; SaveSettings(); OnPropertyChanged(); }
+        set
+        {
+            _nickname = value;
+            _settings.Nickname = value;
+            Chat.LocalNickname = RoomServer.NormalizeNickname(value, "Гость");
+            SaveSettings();
+            OnPropertyChanged();
+        }
     }
 
     public string HostAddressInput
@@ -367,7 +412,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
     }
 
-    public string VadThresholdLabel => $"Порог VAD: {_vadThresholdPercent}%";
+    public string VadThresholdLabel => $"Порог голосовой активации: {_vadThresholdPercent}%";
 
     public bool IsMuted
     {
@@ -381,8 +426,328 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         private set { _isDeafened = value; OnPropertyChanged(); OnPropertyChanged(nameof(DeafenButtonText)); }
     }
 
-    public string MuteButtonText => IsMuted ? "Микрофон выкл." : "Микрофон вкл.";
-    public string DeafenButtonText => IsDeafened ? "Звук выкл." : "Звук вкл.";
+    public string MuteButtonText => IsMuted ? "🎙 Микрофон выкл." : "🎙 Микрофон вкл.";
+    public string DeafenButtonText => IsDeafened ? "🎧 Звук выкл." : "🎧 Звук вкл.";
+
+    // ---------------- Voice options ----------------
+
+    public bool NoiseSuppression
+    {
+        get => _settings.NoiseSuppression;
+        set
+        {
+            _settings.NoiseSuppression = value;
+            _audioEngine.NoiseSuppressionEnabled = value;
+            SaveSettings();
+            OnPropertyChanged();
+        }
+    }
+
+    public bool SoundsEnabled
+    {
+        get => _settings.SoundsEnabled;
+        set
+        {
+            _settings.SoundsEnabled = value;
+            _audioEngine.Sfx.Enabled = value;
+            SaveSettings();
+            OnPropertyChanged();
+        }
+    }
+
+    public bool PushToTalk
+    {
+        get => _settings.PushToTalk;
+        set
+        {
+            if (_settings.PushToTalk == value) return;
+            _settings.PushToTalk = value;
+            SaveSettings();
+            EnablePushToTalk(value);
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(IsVoiceActivity));
+        }
+    }
+
+    public bool IsVoiceActivity
+    {
+        get => !PushToTalk;
+        set => PushToTalk = !value;
+    }
+
+    public string PushToTalkKeyText => _isCapturingPttKey
+        ? "Нажмите клавишу…"
+        : $"Клавиша: {PushToTalkHook.KeyName(_settings.PushToTalkKey)}";
+
+    private void EnablePushToTalk(bool enabled)
+    {
+        _voiceClient.PushToTalkEnabled = enabled;
+        _voiceClient.PushToTalkPressed = false;
+        if (enabled)
+        {
+            if (_pttHook == null)
+            {
+                try
+                {
+                    _pttHook = new PushToTalkHook { KeyCode = _settings.PushToTalkKey };
+                    _pttHook.PressedChanged += pressed => _voiceClient.PushToTalkPressed = pressed;
+                }
+                catch (Exception ex)
+                {
+                    StatusMessage = ex.Message;
+                }
+            }
+        }
+        else if (!_isCapturingPttKey)
+        {
+            _pttHook?.Dispose();
+            _pttHook = null;
+        }
+    }
+
+    public void BeginPushToTalkKeyCapture()
+    {
+        if (_pttHook == null)
+        {
+            try { _pttHook = new PushToTalkHook { KeyCode = _settings.PushToTalkKey }; }
+            catch (Exception ex) { StatusMessage = ex.Message; return; }
+            _pttHook.PressedChanged += pressed => _voiceClient.PushToTalkPressed = pressed;
+        }
+
+        _isCapturingPttKey = true;
+        OnPropertyChanged(nameof(PushToTalkKeyText));
+        _pttHook.CaptureNextKey = vk => _dispatcher.BeginInvoke(() =>
+        {
+            _isCapturingPttKey = false;
+            if (vk != 0x1B) // Esc cancels
+            {
+                _settings.PushToTalkKey = vk;
+                SaveSettings();
+                if (_pttHook != null)
+                    _pttHook.KeyCode = vk;
+            }
+            if (!PushToTalk)
+            {
+                _pttHook?.Dispose();
+                _pttHook = null;
+            }
+            OnPropertyChanged(nameof(PushToTalkKeyText));
+        });
+    }
+
+    // ---------------- Screen sharing ----------------
+
+    public CaptureTarget? SelectedCaptureTarget
+    {
+        get => _selectedCaptureTarget;
+        set { _selectedCaptureTarget = value; OnPropertyChanged(); }
+    }
+
+    public SharePreset SelectedPreset
+    {
+        get => _selectedPreset;
+        set
+        {
+            if (value == null) return;
+            _selectedPreset = value;
+            int index = ScreenCatalog.Presets.ToList().IndexOf(value);
+            if (index >= 0)
+            {
+                _settings.SharePresetIndex = index;
+                SaveSettings();
+            }
+            OnPropertyChanged();
+        }
+    }
+
+    public bool ShareAudio
+    {
+        get => _settings.ShareAudio;
+        set
+        {
+            _settings.ShareAudio = value;
+            SaveSettings();
+            OnPropertyChanged();
+        }
+    }
+
+    public double StreamVolumePercent
+    {
+        get => _settings.StreamVolumePercent;
+        set
+        {
+            _settings.StreamVolumePercent = Math.Clamp(value, 0, 200);
+            SaveSettings();
+            OnPropertyChanged();
+        }
+    }
+
+    public bool IsSharing => _shareController != null;
+    public bool IsNotSharing => _shareController == null;
+    public string ShareButtonText => IsSharing ? "⏹ Остановить трансляцию" : "📺 Начать трансляцию";
+
+    public bool IsShareBusy
+    {
+        get => _isShareBusy;
+        private set { _isShareBusy = value; OnPropertyChanged(); OnPropertyChanged(nameof(IsShareEnabled)); }
+    }
+
+    public bool IsShareEnabled => !_isShareBusy;
+
+    public void RefreshCaptureTargets()
+    {
+        string? previousKey = SelectedCaptureTarget?.Key;
+        var targets = CaptureCatalog.Enumerate();
+        CaptureTargets.Clear();
+        foreach (var t in targets)
+            CaptureTargets.Add(t);
+        SelectedCaptureTarget = targets.FirstOrDefault(t => t.Key == previousKey)
+                                ?? targets.FirstOrDefault(t => t.Monitor?.IsPrimary == true)
+                                ?? targets.FirstOrDefault();
+    }
+
+    public async Task ToggleShareAsync()
+    {
+        if (IsShareBusy)
+            return;
+
+        if (_shareController != null)
+        {
+            await StopShareAsync();
+            StatusMessage = "Трансляция остановлена.";
+            return;
+        }
+
+        if (!IsInRoom)
+        {
+            StatusMessage = "Сначала войдите в комнату.";
+            return;
+        }
+
+        if (CaptureTargets.Count == 0)
+            RefreshCaptureTargets();
+        var target = SelectedCaptureTarget;
+        if (target == null)
+        {
+            StatusMessage = "Не найдено, что транслировать.";
+            return;
+        }
+
+        IsShareBusy = true;
+        try
+        {
+            var session = await _voiceClient.StartScreenShareAsync(CancellationToken.None);
+            var controller = new ScreenShareController(session, target, SelectedPreset,
+                err => _dispatcher.BeginInvoke(async () =>
+                {
+                    StatusMessage = err;
+                    if (_shareController?.Session == session)
+                        await StopShareAsync();
+                }));
+
+            _shareController = controller;
+            controller.Start();
+            NotifyShareChanged();
+            StatusMessage = $"Идёт трансляция: {target.DisplayName}";
+
+            if (ShareAudio)
+            {
+                try
+                {
+                    _shareAudio = await StreamAudioCapture.StartAsync(
+                        packet => session.TrySendAudio(packet),
+                        err => _dispatcher.BeginInvoke(() => StatusMessage = err));
+                    StatusMessage = $"Идёт трансляция со звуком: {target.DisplayName}";
+                }
+                catch (Exception ex)
+                {
+                    StatusMessage = $"Трансляция идёт без звука: {ex.Message}";
+                }
+            }
+
+            _ = session.Completion.ContinueWith(_ => _dispatcher.BeginInvoke(async () =>
+            {
+                if (_shareController?.Session == session)
+                {
+                    await StopShareAsync();
+                    StatusMessage = "Трансляция прервана (потеряна связь с хостом).";
+                }
+            }), TaskScheduler.Default);
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"Не удалось начать трансляцию: {ex.Message}";
+        }
+        finally
+        {
+            IsShareBusy = false;
+        }
+    }
+
+    private async Task StopShareAsync()
+    {
+        var controller = _shareController;
+        var audio = _shareAudio;
+        if (controller == null && audio == null)
+            return;
+
+        _shareController = null;
+        _shareAudio = null;
+        if (_dispatcher.CheckAccess())
+            NotifyShareChanged();
+        else
+            _ = _dispatcher.BeginInvoke(NotifyShareChanged);
+
+        try { if (audio != null) await audio.DisposeAsync(); }
+        catch { /* device already gone */ }
+        try { if (controller != null) await controller.DisposeAsync(); }
+        catch { /* already gone */ }
+    }
+
+    private void NotifyShareChanged()
+    {
+        OnPropertyChanged(nameof(IsSharing));
+        OnPropertyChanged(nameof(IsNotSharing));
+        OnPropertyChanged(nameof(ShareButtonText));
+    }
+
+    /// <summary>Opens (or focuses) the stream window and switches it to this participant.</summary>
+    public void WatchStream(ParticipantViewItem participant)
+    {
+        if (!participant.CanWatch)
+            return;
+
+        var hub = _hubs.FirstOrDefault();
+        if (hub == null)
+        {
+            OpenStreamWindow(participant.PeerId);
+            return;
+        }
+
+        hub.SwitchTo(participant.PeerId);
+        if (hub.WindowState == WindowState.Minimized)
+            hub.WindowState = WindowState.Normal;
+        hub.Activate();
+    }
+
+    /// <summary>Opens an additional stream window (to watch several streams side by side).</summary>
+    public StreamHubWindow OpenStreamWindow(ushort peerId)
+    {
+        var hub = new StreamHubWindow(this, peerId);
+        _hubs.Add(hub);
+        hub.Closed += (_, _) => _hubs.Remove(hub);
+        hub.Show();
+        return hub;
+    }
+
+    private void CloseAllViewers()
+    {
+        foreach (var hub in _hubs.ToList())
+            hub.Close();
+        _hubs.Clear();
+    }
+
+    // ---------------- Devices / interfaces ----------------
 
     public void RefreshInterfaces()
     {
@@ -414,6 +779,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         OnPropertyChanged(nameof(SelectedOutputDevice));
     }
 
+    // ---------------- Room lifecycle ----------------
+
     public async Task CreateRoomAsync()
     {
         if (IsInRoom || IsBusy) return;
@@ -439,8 +806,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 SaveSettings();
 
                 Chat.ResetForNewRoom();
+                PrepareParticipantTracking();
                 _roomServer = new RoomServer(SelectedInterface.Address, port);
                 await _roomServer.StartAsync();
+                Chat.IsHost = true;
                 await _voiceClient.ConnectLocalAsync(_roomServer, Nickname);
 
                 string addr = $"{SelectedInterface.Address}:{_roomServer.BoundPort}";
@@ -449,6 +818,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 RoomBadgeText = $"Комната создана: {addr}";
                 IsInRoom = true;
                 StatusMessage = "Комната активна. Отправьте IP другу.";
+                PlaySound(SoundEffect.RoomJoined);
             }
             catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
             {
@@ -494,12 +864,15 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             try
             {
                 Chat.ResetForNewRoom();
+                Chat.IsHost = false;
+                PrepareParticipantTracking();
                 await _voiceClient.ConnectRemoteAsync(SelectedInterface.Address, hostIp!, port, Nickname);
                 _connectedTargetDisplay = $"{hostIp}:{port}";
                 CopyAddressText = "";
                 RoomBadgeText = $"Подключено к {_connectedTargetDisplay} (пинг: 0 мс)";
                 IsInRoom = true;
                 StatusMessage = "Связь установлена.";
+                PlaySound(SoundEffect.RoomJoined);
             }
             catch (Exception ex)
             {
@@ -526,8 +899,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             IsBusy = true;
             try
             {
+                bool wasInRoom = IsInRoom;
                 await CleanupRoomAsync();
                 StatusMessage = "Вы вышли из комнаты.";
+                if (wasInRoom)
+                    PlaySound(SoundEffect.RoomLeft);
             }
             finally
             {
@@ -545,6 +921,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         bool next = !IsMuted;
         await _voiceClient.SetMutedAsync(next);
         IsMuted = next;
+        PlaySound(next ? SoundEffect.Mute : SoundEffect.Unmute);
     }
 
     public void ToggleDeafen()
@@ -552,6 +929,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         bool next = !IsDeafened;
         _voiceClient.SetDeafened(next);
         IsDeafened = next;
+        PlaySound(next ? SoundEffect.Mute : SoundEffect.Unmute);
     }
 
     public void CopyHostAddress()
@@ -568,141 +946,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
     }
 
-    public void RefreshMonitors()
+    private void PlaySound(SoundEffect effect)
     {
-        var previous = SelectedMonitor;
-        var monitors = ScreenCatalog.EnumerateMonitors();
-        if (monitors.SequenceEqual(Monitors))
-            return;
-
-        Monitors.Clear();
-        foreach (var m in monitors)
-            Monitors.Add(m);
-        SelectedMonitor = monitors.FirstOrDefault(m => m == previous)
-                          ?? monitors.FirstOrDefault(m => m.IsPrimary)
-                          ?? monitors.FirstOrDefault();
-    }
-
-    public async Task ToggleShareAsync()
-    {
-        if (IsShareBusy)
-            return;
-
-        if (_shareController != null)
-        {
-            await StopShareAsync();
-            StatusMessage = "Трансляция остановлена.";
-            return;
-        }
-
-        if (!IsInRoom)
-        {
-            StatusMessage = "Сначала войдите в комнату.";
-            return;
-        }
-
-        if (Monitors.Count == 0)
-            RefreshMonitors();
-        var monitor = SelectedMonitor;
-        if (monitor == null)
-        {
-            StatusMessage = "Не найден ни один экран.";
-            return;
-        }
-
-        IsShareBusy = true;
-        try
-        {
-            var session = await _voiceClient.StartScreenShareAsync(CancellationToken.None);
-            var controller = new ScreenShareController(session, monitor, SelectedPreset,
-                err => _dispatcher.BeginInvoke(async () =>
-                {
-                    StatusMessage = err;
-                    if (_shareController?.Session == session)
-                        await StopShareAsync();
-                }));
-
-            _shareController = controller;
-            controller.Start();
-            NotifyShareChanged();
-            StatusMessage = $"Идёт трансляция: {monitor.DisplayName}";
-
-            _ = session.Completion.ContinueWith(_ => _dispatcher.BeginInvoke(async () =>
-            {
-                if (_shareController?.Session == session)
-                {
-                    await StopShareAsync();
-                    StatusMessage = "Трансляция прервана (потеряна связь с хостом).";
-                }
-            }), TaskScheduler.Default);
-        }
-        catch (Exception ex)
-        {
-            StatusMessage = $"Не удалось начать трансляцию: {ex.Message}";
-        }
-        finally
-        {
-            IsShareBusy = false;
-        }
-    }
-
-    private async Task StopShareAsync()
-    {
-        var controller = _shareController;
-        if (controller == null)
-            return;
-
-        _shareController = null;
-        if (_dispatcher.CheckAccess())
-            NotifyShareChanged();
-        else
-            _ = _dispatcher.BeginInvoke(NotifyShareChanged);
-
-        try { await controller.DisposeAsync(); }
-        catch { /* already gone */ }
-    }
-
-    private void NotifyShareChanged()
-    {
-        OnPropertyChanged(nameof(IsSharing));
-        OnPropertyChanged(nameof(IsNotSharing));
-        OnPropertyChanged(nameof(ShareButtonText));
-    }
-
-    public void WatchStream(ParticipantViewItem participant)
-    {
-        if (!participant.CanWatch)
-            return;
-
-        if (_viewers.TryGetValue(participant.PeerId, out var existing) && existing.IsEnded)
-        {
-            // The participant restarted the stream: replace the finished window.
-            _viewers.Remove(participant.PeerId);
-            existing.Close();
-        }
-        else if (existing != null)
-        {
-            if (existing.WindowState == WindowState.Minimized)
-                existing.WindowState = WindowState.Normal;
-            existing.Activate();
-            return;
-        }
-
-        var window = new StreamViewerWindow(_voiceClient, participant.PeerId, participant.Nickname);
-        _viewers[participant.PeerId] = window;
-        window.Closed += (_, _) =>
-        {
-            if (_viewers.TryGetValue(participant.PeerId, out var w) && ReferenceEquals(w, window))
-                _viewers.Remove(participant.PeerId);
-        };
-        window.Show();
-    }
-
-    private void CloseAllViewers()
-    {
-        foreach (var window in _viewers.Values.ToList())
-            window.Close();
-        _viewers.Clear();
+        // Deafened users hear nothing, chimes included (as in Discord).
+        if (!_isDeafened || effect is SoundEffect.Mute or SoundEffect.Unmute)
+            _audioEngine.Sfx.Play(effect);
     }
 
     private async Task HandleUnexpectedDisconnectAsync(string reason)
@@ -712,6 +960,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         {
             await CleanupRoomAsync();
             StatusMessage = reason;
+            PlaySound(SoundEffect.RoomLeft);
         }
         finally
         {
@@ -732,17 +981,44 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
 
         IsInRoom = false;
+        Chat.IsHost = false;
         _connectedTargetDisplay = "";
         CopyAddressText = "";
         RoomBadgeText = "";
         if (_dispatcher.CheckAccess())
+        {
             Participants.Clear();
+            LiveStreams.Clear();
+        }
+    }
+
+    // ---------------- Participants ----------------
+
+    private void PrepareParticipantTracking()
+    {
+        _knownPeers.Clear();
+        _participantsPrimed = false;
     }
 
     private void RefreshParticipants()
     {
         var snapshots = _voiceClient.GetParticipants();
         var byId = snapshots.ToDictionary(s => s.PeerId);
+
+        bool chime = _participantsPrimed && _isInRoom;
+        foreach (var id in _knownPeers.Where(id => !byId.ContainsKey(id)).ToList())
+        {
+            _knownPeers.Remove(id);
+            if (chime && id != _voiceClient.LocalPeerId)
+                PlaySound(SoundEffect.PeerLeft);
+        }
+        foreach (var snap in snapshots)
+        {
+            if (_knownPeers.Add(snap.PeerId) && chime && snap.PeerId != _voiceClient.LocalPeerId)
+                PlaySound(SoundEffect.PeerJoined);
+        }
+        if (_isInRoom && snapshots.Count > 0)
+            _participantsPrimed = true;
 
         for (int i = Participants.Count - 1; i >= 0; i--)
         {
@@ -755,9 +1031,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             var existing = Participants.FirstOrDefault(p => p.PeerId == snap.PeerId);
             if (existing != null)
             {
+                if (!existing.IsStreaming && snap.IsStreaming && !existing.IsLocal && chime)
+                    PlaySound(SoundEffect.StreamStarted);
                 existing.IsMuted = snap.IsMuted;
                 existing.IsSpeaking = snap.IsSpeaking;
                 existing.IsStreaming = snap.IsStreaming;
+                existing.StreamViewers = snap.StreamViewers;
             }
             else
             {
@@ -766,6 +1045,24 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                     snap.PeerId == _voiceClient.LocalPeerId,
                     (id, vol) => _voiceClient.SetPeerVolume(id, vol)));
             }
+        }
+
+        SyncLiveStreams();
+        Chat.MentionNames = Participants.Where(p => !p.IsLocal).Select(p => p.Nickname).ToList();
+    }
+
+    private void SyncLiveStreams()
+    {
+        var live = Participants.Where(p => p.CanWatch).ToList();
+        for (int i = LiveStreams.Count - 1; i >= 0; i--)
+        {
+            if (!live.Contains(LiveStreams[i]))
+                LiveStreams.RemoveAt(i);
+        }
+        foreach (var p in live)
+        {
+            if (!LiveStreams.Contains(p))
+                LiveStreams.Add(p);
         }
     }
 
@@ -779,7 +1076,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             {
                 item.IsSpeaking = snap.IsSpeaking;
                 item.IsMuted = snap.IsMuted;
-                item.IsStreaming = snap.IsStreaming;
             }
         }
     }
@@ -809,6 +1105,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
         return IPAddress.TryParse(trimmed, out ip) && ip.AddressFamily == AddressFamily.InterNetwork;
     }
+
+    // ---------------- Infrastructure ----------------
 
     private async Task<bool> TryEnterRoomLockAsync()
     {
@@ -850,10 +1148,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         _saveTimer.Start();
     }
 
-    /// <summary>Must be called on the UI thread before disposal (DispatcherTimer is thread-affine).</summary>
+    /// <summary>Must be called on the UI thread before disposal (DispatcherTimer and windows are thread-affine).</summary>
     public void StopTimersAndFlushSettings()
     {
         CloseAllViewers();
+        _pttHook?.Dispose();
+        _pttHook = null;
         _uiTimer.Stop();
         _audioRestartTimer.Stop();
         if (_saveTimer.IsEnabled)
