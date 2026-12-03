@@ -14,6 +14,7 @@ using LanVoice.App.Stickers;
 using LanVoice.App.Views;
 using LanVoice.Core.Audio;
 using LanVoice.Core.Network;
+using LanVoice.Core.Protocol;
 using LanVoice.Core.Session;
 using LanVoice.Core.Storage;
 
@@ -168,6 +169,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private bool _isBusy;
     private string _roomBadgeText = "";
     private string _copyAddressText = "";
+    private string _copyAddressButtonText = "📋 Копировать адрес";
+    private string _roomAddressHint = "";
+    private string _hostPasswordInput = "";
+    private string _joinPasswordInput = "";
+    private string _activeRoomPassword = "";
+    private bool _showActivePassword;
+    private string _securityBadgeText = "🔒 AES-256-GCM";
     private string _statusMessage = "Готов к подключению";
     private bool _showRadminWarning;
     private double _micLevelPercent;
@@ -186,7 +194,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     private RoomListener? _roomListener;
     private RoomBeacon? _roomBeacon;
-    private (IPAddress Bind, IPAddress Host, int Port)? _lastJoin;
+    private (IPAddress Bind, IPAddress Host, int Port, string? Password)? _lastJoin;
     private CancellationTokenSource? _reconnectCts;
     private bool _isReconnecting;
 
@@ -201,6 +209,14 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         _nickname = _settings.Nickname;
         _hostAddressInput = _settings.LastHostAddress;
         _portInput = _settings.Port.ToString();
+        _hostPasswordInput = string.IsNullOrWhiteSpace(_settings.RoomPassword)
+            ? SecureTransport.GenerateReadablePassword()
+            : _settings.RoomPassword;
+        if (string.IsNullOrWhiteSpace(_settings.RoomPassword))
+        {
+            _settings.RoomPassword = _hostPasswordInput;
+        }
+        _joinPasswordInput = _settings.JoinPassword;
         _vadThresholdPercent = Math.Clamp(_settings.VadThresholdPercent, 0, 100);
         _voiceClient.VadThresholdPercent = _vadThresholdPercent;
         Chat.LocalNickname = _nickname;
@@ -394,6 +410,78 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     }
 
     public bool HasCopyAddress => !string.IsNullOrEmpty(_copyAddressText);
+
+    public string CopyAddressButtonText
+    {
+        get => _copyAddressButtonText;
+        private set { _copyAddressButtonText = value; OnPropertyChanged(); }
+    }
+
+    public string RoomAddressHint
+    {
+        get => _roomAddressHint;
+        private set { _roomAddressHint = value; OnPropertyChanged(); OnPropertyChanged(nameof(HasRoomAddressHint)); }
+    }
+
+    public bool HasRoomAddressHint => !string.IsNullOrEmpty(_roomAddressHint);
+
+    public string HostPasswordInput
+    {
+        get => _hostPasswordInput;
+        set
+        {
+            _hostPasswordInput = value;
+            _settings.RoomPassword = value;
+            SaveSettings();
+            OnPropertyChanged();
+        }
+    }
+
+    public string JoinPasswordInput
+    {
+        get => _joinPasswordInput;
+        set
+        {
+            _joinPasswordInput = value;
+            _settings.JoinPassword = value;
+            SaveSettings();
+            OnPropertyChanged();
+        }
+    }
+
+    public string ActiveRoomPassword
+    {
+        get => _activeRoomPassword;
+        private set
+        {
+            _activeRoomPassword = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(HasActiveRoomPassword));
+            OnPropertyChanged(nameof(ActiveRoomPasswordDisplay));
+        }
+    }
+
+    public bool HasActiveRoomPassword => !string.IsNullOrEmpty(_activeRoomPassword);
+
+    public bool ShowActivePassword
+    {
+        get => _showActivePassword;
+        set
+        {
+            _showActivePassword = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(ActiveRoomPasswordDisplay));
+        }
+    }
+
+    public string ActiveRoomPasswordDisplay =>
+        string.IsNullOrEmpty(_activeRoomPassword) ? "" : (_showActivePassword ? _activeRoomPassword : "••••••••••••");
+
+    public string SecurityBadgeText
+    {
+        get => _securityBadgeText;
+        private set { _securityBadgeText = value; OnPropertyChanged(); }
+    }
 
     public string StatusMessage
     {
@@ -850,7 +938,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
     }
 
-    private async Task ReconnectLoopAsync((IPAddress Bind, IPAddress Host, int Port) target, string reason)
+    private async Task ReconnectLoopAsync((IPAddress Bind, IPAddress Host, int Port, string? Password) target, string reason)
     {
         _reconnectCts?.Cancel();
         var cts = new CancellationTokenSource();
@@ -875,10 +963,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                         return;
                     PrepareParticipantTracking();
                     Chat.IsHost = false;
-                    await _voiceClient.ConnectRemoteAsync(target.Bind, target.Host, target.Port, Nickname);
+                    await _voiceClient.ConnectRemoteAsync(target.Bind, target.Host, target.Port, Nickname, target.Password);
                     bool restarted = Chat.EnterRoom(_voiceClient.RoomId);
                     _connectedTargetDisplay = $"{target.Host}:{target.Port}";
                     RoomBadgeText = $"Подключено к {_connectedTargetDisplay} (пинг: 0 мс)";
+                    SecurityBadgeText = string.IsNullOrEmpty(target.Password)
+                        ? "🔒 AES-256-GCM · Шифрование активно"
+                        : "🔒 AES-256-GCM · Защищено паролем";
                     IsInRoom = true;
                     StatusMessage = restarted
                         ? "Связь восстановлена. Хост перезапустил комнату: старые файлы из чата больше недоступны."
@@ -972,7 +1063,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
                 Chat.ResetForNewRoom();
                 PrepareParticipantTracking();
-                _roomServer = new RoomServer(SelectedInterface.Address, port);
+                string roomPassword = HostPasswordInput.Trim();
+                _roomServer = new RoomServer(SelectedInterface.Address, port, password: roomPassword);
                 await _roomServer.StartAsync();
                 Chat.IsHost = true;
                 await _voiceClient.ConnectLocalAsync(_roomServer, Nickname);
@@ -981,9 +1073,35 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 string addr = $"{SelectedInterface.Address}:{_roomServer.BoundPort}";
                 _connectedTargetDisplay = "";
                 CopyAddressText = addr;
-                RoomBadgeText = $"Комната создана: {addr}";
+                ActiveRoomPassword = roomPassword;
+                ShowActivePassword = false;
+                SecurityBadgeText = string.IsNullOrEmpty(roomPassword)
+                    ? "🔒 AES-256-GCM · Без пароля (задайте пароль для открытого порта!)"
+                    : "🔒 AES-256-GCM · Защищено паролем";
+
+                if (SelectedInterface.IsRadmin)
+                {
+                    CopyAddressButtonText = "📋 Копировать Radmin IP";
+                    RoomBadgeText = $"Комната активна · {addr}";
+                    RoomAddressHint = "";
+                }
+                else if (IPAddress.IsLoopback(SelectedInterface.Address))
+                {
+                    CopyAddressButtonText = "📋 Копировать адрес";
+                    RoomBadgeText = $"Комната активна · {addr}";
+                    RoomAddressHint = "";
+                }
+                else
+                {
+                    CopyAddressButtonText = "📋 Копировать локальный IP";
+                    RoomBadgeText = $"Комната активна · LAN {addr}";
+                    RoomAddressHint = $"Для входа из интернета друг вводит внешний IP роутера:{_roomServer.BoundPort} и пароль комнаты.";
+                }
+
                 IsInRoom = true;
-                StatusMessage = "Комната активна. Друзья увидят её в списке «Комнаты в сети» или по IP.";
+                StatusMessage = string.IsNullOrEmpty(roomPassword)
+                    ? "Комната активна (шифрование AES-256-GCM). Рекомендуется задать пароль."
+                    : "Комната активна и защищена паролем (AES-256-GCM + защита от подбора).";
                 PlaySound(SoundEffect.RoomJoined);
                 StartBeacon();
                 RefreshDiscoveredRooms();
@@ -1035,14 +1153,20 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 Chat.ResetForNewRoom();
                 Chat.IsHost = false;
                 PrepareParticipantTracking();
-                await _voiceClient.ConnectRemoteAsync(SelectedInterface.Address, hostIp!, port, Nickname);
+                string joinPassword = JoinPasswordInput.Trim();
+                await _voiceClient.ConnectRemoteAsync(SelectedInterface.Address, hostIp!, port, Nickname, joinPassword);
                 Chat.EnterRoom(_voiceClient.RoomId);
-                _lastJoin = (SelectedInterface.Address, hostIp!, port);
+                _lastJoin = (SelectedInterface.Address, hostIp!, port, joinPassword);
                 _connectedTargetDisplay = $"{hostIp}:{port}";
                 CopyAddressText = "";
+                ActiveRoomPassword = "";
+                RoomAddressHint = "";
+                SecurityBadgeText = string.IsNullOrEmpty(joinPassword)
+                    ? "🔒 AES-256-GCM · Шифрование активно"
+                    : "🔒 AES-256-GCM · Защищено паролем";
                 RoomBadgeText = $"Подключено к {_connectedTargetDisplay} (пинг: 0 мс)";
                 IsInRoom = true;
-                StatusMessage = "Связь установлена.";
+                StatusMessage = "Защищённое соединение установлено (AES-256-GCM).";
                 PlaySound(SoundEffect.RoomJoined);
             }
             catch (Exception ex)
@@ -1105,6 +1229,28 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         PlaySound(next ? SoundEffect.Mute : SoundEffect.Unmute);
     }
 
+    public void GenerateRoomPassword()
+    {
+        HostPasswordInput = SecureTransport.GenerateReadablePassword();
+        StatusMessage = "Сгенерирован новый пароль комнаты.";
+    }
+
+    public void ToggleActivePasswordVisibility() => ShowActivePassword = !ShowActivePassword;
+
+    public void CopyRoomPassword()
+    {
+        if (string.IsNullOrEmpty(ActiveRoomPassword)) return;
+        try
+        {
+            Clipboard.SetText(ActiveRoomPassword);
+            StatusMessage = "Пароль комнаты скопирован в буфер обмена.";
+        }
+        catch (ExternalException)
+        {
+            StatusMessage = "Не удалось скопировать пароль: буфер обмена занят.";
+        }
+    }
+
     public void CopyHostAddress()
     {
         if (string.IsNullOrEmpty(CopyAddressText)) return;
@@ -1158,6 +1304,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             await _roomServer.DisposeAsync();
             _roomServer = null;
         }
+        ActiveRoomPassword = "";
+        ShowActivePassword = false;
+        RoomAddressHint = "";
 
         IsInRoom = false;
         Chat.IsHost = false;

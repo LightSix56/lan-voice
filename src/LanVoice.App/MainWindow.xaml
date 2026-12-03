@@ -3,12 +3,12 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:controls="clr-namespace:LanVoice.App.Controls"
         Title="LanVoice"
-        Width="1120" Height="840" MinWidth="880" MinHeight="680"
-        Background="#13161C" Foreground="#E9ECF1"
+        Width="1140" Height="850" MinWidth="900" MinHeight="700"
+        Background="#0F1218" Foreground="#E9ECF1"
         FontFamily="Segoe UI" WindowStartupLocation="CenterScreen">
     <Window.Resources>
         <Style TargetType="Button">
-            <Setter Property="Background" Value="#2563EB"/>
+            <Setter Property="Background" Value="#3B82F6"/>
             <Setter Property="Foreground" Value="White"/>
             <Setter Property="BorderThickness" Value="0"/>
             <Setter Property="Padding" Value="12,7"/>
@@ -18,15 +18,15 @@
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
                         <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="6" Padding="{TemplateBinding Padding}">
+                                BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="7" Padding="{TemplateBinding Padding}">
                             <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Bd" Property="Opacity" Value="0.85"/>
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.88"/>
                             </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
-                                <Setter TargetName="Bd" Property="Opacity" Value="0.45"/>
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.42"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -34,14 +34,14 @@
             </Setter>
         </Style>
         <Style x:Key="SmallButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
-            <Setter Property="Background" Value="#2A303D"/>
-            <Setter Property="Padding" Value="9,3"/>
+            <Setter Property="Background" Value="#252C3B"/>
+            <Setter Property="Padding" Value="9,4"/>
             <Setter Property="FontSize" Value="11"/>
             <Setter Property="Margin" Value="0,0,6,0"/>
         </Style>
         <Style x:Key="IconButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
-            <Setter Property="Background" Value="#2A303D"/>
-            <Setter Property="Padding" Value="6,2"/>
+            <Setter Property="Background" Value="#252C3B"/>
+            <Setter Property="Padding" Value="7,3"/>
             <Setter Property="FontSize" Value="13"/>
             <Setter Property="FontFamily" Value="Segoe UI Emoji, Segoe UI"/>
             <Setter Property="Margin" Value="2,0,0,0"/>
@@ -56,12 +56,30 @@
             <Setter Property="FontWeight" Value="Normal"/>
         </Style>
         <Style TargetType="TextBox">
-            <Setter Property="Background" Value="#1D222B"/>
-            <Setter Property="Foreground" Value="#E9ECF1"/>
-            <Setter Property="BorderBrush" Value="#2E3644"/>
+            <Setter Property="Background" Value="#141923"/>
+            <Setter Property="Foreground" Value="#F1F5F9"/>
+            <Setter Property="BorderBrush" Value="#2B3446"/>
             <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="Padding" Value="8,6"/>
-            <Setter Property="CaretBrush" Value="#E9ECF1"/>
+            <Setter Property="Padding" Value="9,6"/>
+            <Setter Property="CaretBrush" Value="#60A5FA"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TextBox">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="6">
+                            <ScrollViewer x:Name="PART_ContentHost" Margin="0" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsFocused" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="#3B82F6"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.55"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
         </Style>
         <Style TargetType="ComboBox">
             <Setter Property="Padding" Value="8,5"/>
@@ -206,8 +224,15 @@
             </Grid.RowDefinitions>
 
             <!-- Сеть и подключение -->
-            <Border Grid.Row="0" Background="#1A1E26" CornerRadius="8" Padding="12" Margin="0,0,0,10">
+            <Border Grid.Row="0" Background="#161B24" BorderBrush="#242C3B" BorderThickness="1" CornerRadius="10" Padding="13" Margin="0,0,0,10">
                 <StackPanel>
+                    <DockPanel Margin="0,0,0,10">
+                        <Border DockPanel.Dock="Right" Background="#162920" BorderBrush="#22C55E" BorderThickness="1" CornerRadius="10" Padding="7,2" VerticalAlignment="Center">
+                            <TextBlock Text="🔒 E2EE" FontSize="10" FontWeight="SemiBold" Foreground="#4ADE80" FontFamily="Segoe UI Emoji, Segoe UI"/>
+                        </Border>
+                        <TextBlock Text="🎧 LanVoice" FontSize="14" FontWeight="Bold" Foreground="#F8FAFC" VerticalAlignment="Center" FontFamily="Segoe UI Emoji, Segoe UI"/>
+                    </DockPanel>
+
                     <Grid Margin="0,0,0,8">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
@@ -215,7 +240,7 @@
                         </Grid.ColumnDefinitions>
                         <ComboBox Grid.Column="0" ItemsSource="{Binding Interfaces}" SelectedItem="{Binding SelectedInterface}"
                                   DisplayMemberPath="DisplayName" IsEnabled="{Binding IsNotInRoom}" Margin="0,0,6,0"/>
-                        <Button Grid.Column="1" Content="↻" Background="#2A303D" Click="RefreshInterfaces_Click"
+                        <Button Grid.Column="1" Content="↻" Background="#252C3B" Click="RefreshInterfaces_Click"
                                 IsEnabled="{Binding IsNotInRoom}" ToolTip="Обновить интерфейсы" Padding="10,5"/>
                     </Grid>
 
@@ -223,48 +248,78 @@
                                Visibility="{Binding ShowRadminWarning, Converter={StaticResource BoolToVis}}"
                                Foreground="#F59E0B" FontSize="11" TextWrapping="Wrap" Margin="0,0,0,8"/>
 
-                    <Grid Margin="0,0,0,8">
+                    <Grid Margin="0,0,0,10">
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="56"/>
                             <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
-                        <TextBlock Text="Ник:" VerticalAlignment="Center" Foreground="#9CA3AF" Margin="0,0,8,0"/>
+                        <TextBlock Text="Ник:" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="12"/>
                         <TextBox Grid.Column="1" Text="{Binding Nickname, UpdateSourceTrigger=PropertyChanged}" IsEnabled="{Binding IsNotInRoom}"
                                  MaxLength="32"/>
                     </Grid>
 
                     <StackPanel Visibility="{Binding IsNotInRoom, Converter={StaticResource BoolToVis}}">
-                        <Grid Margin="0,0,0,8">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="*"/>
-                            </Grid.ColumnDefinitions>
-                            <RadioButton Grid.Column="0" Content="Создать комнату" IsChecked="{Binding IsHostTab}"
-                                         Foreground="#E9ECF1" GroupName="Mode" Margin="0,0,6,0"/>
-                            <RadioButton Grid.Column="1" Content="Подключиться" IsChecked="{Binding IsJoinTab}"
-                                         Foreground="#E9ECF1" GroupName="Mode"/>
-                        </Grid>
+                        <Border Background="#11161F" CornerRadius="7" Padding="8,5" Margin="0,0,0,10">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <RadioButton Grid.Column="0" Content="Создать комнату" IsChecked="{Binding IsHostTab}"
+                                             Foreground="#E9ECF1" GroupName="Mode" Margin="0,0,6,0"/>
+                                <RadioButton Grid.Column="1" Content="Подключиться" IsChecked="{Binding IsJoinTab}"
+                                             Foreground="#E9ECF1" GroupName="Mode"/>
+                            </Grid>
+                        </Border>
 
-                        <Grid Visibility="{Binding IsHostTab, Converter={StaticResource BoolToVis}}">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto"/>
-                                <ColumnDefinition Width="80"/>
-                                <ColumnDefinition Width="*"/>
-                            </Grid.ColumnDefinitions>
-                            <TextBlock Text="Порт:" VerticalAlignment="Center" Foreground="#9CA3AF" Margin="0,0,8,0"/>
-                            <TextBox Grid.Column="1" Text="{Binding PortInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0"/>
-                            <Button Grid.Column="2" Content="Создать комнату" Click="CreateRoom_Click" IsEnabled="{Binding IsNotBusy}"/>
-                        </Grid>
+                        <StackPanel Visibility="{Binding IsHostTab, Converter={StaticResource BoolToVis}}">
+                            <Grid Margin="0,0,0,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="56"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="Пароль:" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="12"/>
+                                <TextBox Grid.Column="1" Text="{Binding HostPasswordInput, UpdateSourceTrigger=PropertyChanged}"
+                                         ToolTip="Пароль защищает комнату от посторонних и шифрует весь трафик (AES-256-GCM)"
+                                         Margin="0,0,6,0"/>
+                                <Button Grid.Column="2" Content="🎲" Background="#252C3B" Click="GeneratePassword_Click"
+                                        Padding="9,6" ToolTip="Сгенерировать новый надёжный пароль" FontFamily="Segoe UI Emoji, Segoe UI"/>
+                            </Grid>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="56"/>
+                                    <ColumnDefinition Width="82"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="Порт:" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="12"/>
+                                <TextBox Grid.Column="1" Text="{Binding PortInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0"/>
+                                <Button Grid.Column="2" Content="Создать комнату" Click="CreateRoom_Click" IsEnabled="{Binding IsNotBusy}"/>
+                            </Grid>
+                        </StackPanel>
 
-                        <Grid Visibility="{Binding IsJoinTab, Converter={StaticResource BoolToVis}}">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-                            <TextBox Grid.Column="0" Text="{Binding HostAddressInput, UpdateSourceTrigger=PropertyChanged}"
-                                     ToolTip="Например: 26.142.88.15 или 26.142.88.15:7777" Margin="0,0,8,0"/>
-                            <Button Grid.Column="1" Content="Войти" Click="JoinRoom_Click" IsEnabled="{Binding IsNotBusy}"/>
-                        </Grid>
+                        <StackPanel Visibility="{Binding IsJoinTab, Converter={StaticResource BoolToVis}}">
+                            <Grid Margin="0,0,0,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="56"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="Адрес:" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="12"/>
+                                <TextBox Grid.Column="1" Text="{Binding HostAddressInput, UpdateSourceTrigger=PropertyChanged}"
+                                         ToolTip="Белый IP роутера хоста (например: 95.10.20.30:7777) или Radmin IP (26.x.x.x:7777)"/>
+                            </Grid>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="56"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="Пароль:" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="12"/>
+                                <TextBox Grid.Column="1" Text="{Binding JoinPasswordInput, UpdateSourceTrigger=PropertyChanged}"
+                                         ToolTip="Пароль комнаты, который сообщил хост" Margin="0,0,8,0"/>
+                                <Button Grid.Column="2" Content="Войти" Click="JoinRoom_Click" IsEnabled="{Binding IsNotBusy}" Padding="18,7"/>
+                            </Grid>
+                        </StackPanel>
 
                         <!-- Переподключение -->
                         <Border Background="#2A2718" CornerRadius="6" Padding="8,6" Margin="0,10,0,0"
@@ -279,11 +334,11 @@
 
                         <!-- Комнаты в сети -->
                         <StackPanel Margin="0,10,0,0" Visibility="{Binding HasDiscoveredRooms, Converter={StaticResource BoolToVis}}">
-                            <TextBlock Text="Комнаты в сети" Foreground="#9CA3AF" FontSize="11" Margin="0,0,0,4"/>
+                            <TextBlock Text="Комнаты в сети" Foreground="#94A3B8" FontSize="11" Margin="0,0,0,4"/>
                             <ItemsControl ItemsSource="{Binding DiscoveredRooms}">
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate>
-                                        <Border Background="#222733" CornerRadius="6" Padding="8,5" Margin="0,0,0,4">
+                                        <Border Background="#1D2432" CornerRadius="7" Padding="8,6" Margin="0,0,0,4">
                                             <DockPanel>
                                                 <Button DockPanel.Dock="Right" Content="Войти" Style="{StaticResource SmallButton}" Background="#16A34A"
                                                         Margin="0" Click="JoinDiscovered_Click" IsEnabled="{Binding IsCompatible}"/>
@@ -292,7 +347,7 @@
                                                         <Run Text="🎧"/>
                                                         <Run Text="{Binding HostNickname, Mode=OneWay}" FontWeight="SemiBold"/>
                                                     </TextBlock>
-                                                    <TextBlock FontSize="11" Foreground="#9CA3AF">
+                                                    <TextBlock FontSize="11" Foreground="#94A3B8">
                                                         <Run Text="{Binding Endpoint, Mode=OneWay}"/>
                                                         <Run Text="· в комнате:"/>
                                                         <Run Text="{Binding Participants, Mode=OneWay}"/>
@@ -307,14 +362,41 @@
                     </StackPanel>
 
                     <StackPanel Visibility="{Binding IsInRoom, Converter={StaticResource BoolToVis}}">
-                        <TextBlock Text="{Binding RoomBadgeText}" FontWeight="SemiBold" Foreground="#34D399" Margin="0,0,0,8"/>
+                        <TextBlock Text="{Binding RoomBadgeText}" FontWeight="SemiBold" Foreground="#34D399" TextWrapping="Wrap" Margin="0,0,0,4"/>
+
+                        <Border Background="#13241C" BorderBrush="#1F4D36" BorderThickness="1" CornerRadius="6" Padding="8,4" Margin="0,0,0,6">
+                            <TextBlock Text="{Binding SecurityBadgeText}" FontSize="11" Foreground="#6EE7B7" TextWrapping="Wrap"
+                                       FontFamily="Segoe UI Emoji, Segoe UI"/>
+                        </Border>
+
+                        <TextBlock Text="{Binding RoomAddressHint}" Visibility="{Binding HasRoomAddressHint, Converter={StaticResource BoolToVis}}"
+                                   FontSize="11" Foreground="#94A3B8" TextWrapping="Wrap" Margin="0,0,0,8"/>
+
+                        <!-- Пароль активной комнаты (для хоста) -->
+                        <Border Background="#1C2230" BorderBrush="#2A3346" BorderThickness="1" CornerRadius="7" Padding="8,5" Margin="0,0,0,8"
+                                Visibility="{Binding HasActiveRoomPassword, Converter={StaticResource BoolToVis}}">
+                            <DockPanel>
+                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                    <Button Content="👁" Style="{StaticResource IconButton}" Click="TogglePasswordVisibility_Click"
+                                            ToolTip="Показать / скрыть пароль"/>
+                                    <Button Content="📋" Style="{StaticResource IconButton}" Click="CopyPassword_Click"
+                                            ToolTip="Копировать пароль комнаты"/>
+                                </StackPanel>
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock Text="🔑 " Foreground="#FBBF24" FontFamily="Segoe UI Emoji, Segoe UI"/>
+                                    <TextBlock Text="{Binding ActiveRoomPasswordDisplay}" Foreground="#E2E8F0" FontFamily="Consolas, Segoe UI" FontSize="12"/>
+                                </StackPanel>
+                            </DockPanel>
+                        </Border>
+
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
-                            <Button Grid.Column="0" Content="Копировать Radmin IP" Background="#2A303D" Click="CopyAddress_Click"
-                                    Visibility="{Binding HasCopyAddress, Converter={StaticResource BoolToVis}}" Margin="0,0,8,0"/>
+                            <Button Grid.Column="0" Content="{Binding CopyAddressButtonText}" Background="#252C3B" Click="CopyAddress_Click"
+                                    Visibility="{Binding HasCopyAddress, Converter={StaticResource BoolToVis}}" Margin="0,0,8,0"
+                                    FontFamily="Segoe UI Emoji, Segoe UI"/>
                             <Button Grid.Column="1" Content="Отключиться" Background="#DC2626" Click="LeaveRoom_Click" IsEnabled="{Binding IsNotBusy}"/>
                         </Grid>
 
@@ -358,13 +440,13 @@
             </Border>
 
             <!-- Участники -->
-            <Border Grid.Row="1" Background="#1A1E26" CornerRadius="8" Padding="12" Margin="0,0,0,10">
+            <Border Grid.Row="1" Background="#161B24" BorderBrush="#242C3B" BorderThickness="1" CornerRadius="10" Padding="12" Margin="0,0,0,10">
                 <Grid>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="*"/>
                     </Grid.RowDefinitions>
-                    <TextBlock Text="Участники" FontWeight="SemiBold" Foreground="#9CA3AF" Margin="0,0,0,8"/>
+                    <TextBlock Text="Участники" FontWeight="SemiBold" Foreground="#94A3B8" Margin="0,0,0,8"/>
                     <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
                         <ItemsControl ItemsSource="{Binding Participants}" ItemTemplate="{StaticResource ParticipantTemplate}"/>
                     </ScrollViewer>
@@ -372,7 +454,7 @@
             </Border>
 
             <!-- Голос -->
-            <Border Grid.Row="2" Background="#1A1E26" CornerRadius="8" Padding="12" Margin="0,0,0,8">
+            <Border Grid.Row="2" Background="#161B24" BorderBrush="#242C3B" BorderThickness="1" CornerRadius="10" Padding="12" Margin="0,0,0,8">
                 <StackPanel>
                     <Expander Header="⚙ Настройки голоса и звука" Foreground="#9CA3AF" Margin="0,0,0,8" FontFamily="Segoe UI Emoji, Segoe UI">
                         <StackPanel Margin="0,6,0,0">
@@ -444,7 +526,7 @@
         </Grid>
 
         <!-- ================= Чат ================= -->
-        <Border Grid.Column="1" Background="#1A1E26" CornerRadius="8" Margin="12,0,0,0" Padding="12,12,4,12"
+        <Border Grid.Column="1" Background="#161B24" BorderBrush="#242C3B" BorderThickness="1" CornerRadius="10" Margin="12,0,0,0" Padding="14,12,6,12"
                 AllowDrop="True" DragOver="Chat_DragOver" Drop="Chat_Drop">
             <Grid>
                 <Grid.RowDefinitions>

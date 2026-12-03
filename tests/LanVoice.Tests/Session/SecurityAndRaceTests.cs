@@ -18,14 +18,15 @@ public class SecurityAndRaceTests
         return tone;
     }
 
-    private static async Task<(TcpClient Tcp, UdpClient Udp, ushort PeerId, uint Token)> JoinRawAsync(RoomServer server, string nick)
+    private static async Task<(TcpClient Tcp, UdpClient Udp, ushort PeerId, uint Token, System.Security.Cryptography.AesGcm VoiceGcm)> JoinRawAsync(RoomServer server, string nick)
     {
         var tcp = new TcpClient();
         await tcp.ConnectAsync(IPAddress.Loopback, server.BoundPort);
-        var stream = tcp.GetStream();
+        var stream = await SecureTransport.HandshakeClientAsync(tcp.GetStream(), server.Password, default);
         await ControlFraming.WriteAsync(stream, ControlMessage.CreateJoinRequest(nick), default);
         var accepted = await ControlFraming.ReadAsync(stream, default);
         Assert.Equal(ControlMessageType.JoinAccepted, accepted!.Type);
+        var voiceGcm = new System.Security.Cryptography.AesGcm(Convert.FromBase64String(accepted.VoiceKey!), AudioConstants.EncryptedVoiceTagBytes);
         _ = Task.Run(async () =>
         {
             try { while (await ControlFraming.ReadAsync(stream, default) != null) { } }
@@ -33,10 +34,10 @@ public class SecurityAndRaceTests
         });
 
         var udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
-        byte[] keepalive = new byte[AudioConstants.VoiceHeaderBytes];
-        VoicePacketCodec.Write(keepalive, accepted.PeerId!.Value, accepted.SessionToken!.Value, 0, 0, ReadOnlySpan<byte>.Empty);
+        byte[] keepalive = new byte[AudioConstants.EncryptedVoiceOverheadBytes];
+        VoicePacketCodec.WriteEncrypted(keepalive, voiceGcm, isServerToClient: false, accepted.PeerId!.Value, accepted.SessionToken!.Value, 0, 0, 1, ReadOnlySpan<byte>.Empty);
         await udp.SendAsync(keepalive, new IPEndPoint(IPAddress.Loopback, server.BoundPort));
-        return (tcp, udp, accepted.PeerId.Value, accepted.SessionToken.Value);
+        return (tcp, udp, accepted.PeerId.Value, accepted.SessionToken.Value, voiceGcm);
     }
 
     private static async Task<int> DrainAsync(UdpClient udp, int settleMs = 150)
@@ -62,9 +63,10 @@ public class SecurityAndRaceTests
         await victim.ConnectRemoteAsync(IPAddress.Loopback, IPAddress.Loopback, server.BoundPort, "Victim");
         victim.VadThresholdPercent = 5;
 
-        var (tcp, udp, _, _) = await JoinRawAsync(server, "Attacker");
+        var (tcp, udp, _, attackerToken, attackerGcm) = await JoinRawAsync(server, "Attacker");
         using var _tcp = tcp;
         using var _udp = udp;
+        using var _gcm = attackerGcm;
         await Task.Delay(100);
 
         var tone = Tone();
@@ -72,14 +74,14 @@ public class SecurityAndRaceTests
 
         using var rcvCts = new CancellationTokenSource(2000);
         var got = await udp.ReceiveAsync(rcvCts.Token);
-        Assert.True(VoicePacketCodec.TryParse(got.Buffer, out var forwarded));
+        Assert.True(VoicePacketCodec.TryDecrypt(got.Buffer, attackerGcm, isServerToClient: true, out var forwarded));
         Assert.Equal(victim.LocalPeerId, forwarded.PeerId);
-        uint forwardedToken = BinaryPrimitives.ReadUInt32LittleEndian(got.Buffer.AsSpan(4));
-        Assert.Equal(0u, forwardedToken);
+        // Forwarded packet carries attacker's own SessionToken (never victim's token).
+        Assert.Equal(attackerToken, forwarded.SessionToken);
 
-        // Spoofing the victim with the (zeroed) token must not redirect the victim's route.
-        byte[] spoof = new byte[AudioConstants.VoiceHeaderBytes];
-        VoicePacketCodec.Write(spoof, victim.LocalPeerId, forwardedToken, 0, 0, ReadOnlySpan<byte>.Empty);
+        // Spoofing the victim with attacker's key/token must be rejected by server AES-GCM verification.
+        byte[] spoof = new byte[AudioConstants.EncryptedVoiceOverheadBytes];
+        VoicePacketCodec.WriteEncrypted(spoof, attackerGcm, isServerToClient: false, victim.LocalPeerId, attackerToken, 0, 0, 2, ReadOnlySpan<byte>.Empty);
         await udp.SendAsync(spoof, serverEp);
 
         await using var speaker = new VoiceClient();
@@ -267,7 +269,7 @@ public class SecurityAndRaceTests
         // (longer than the old 2s ControlWriteTimeout lock wait!)
         using var slowTcp = new TcpClient();
         await slowTcp.ConnectAsync(IPAddress.Loopback, server.BoundPort);
-        var slowStream = slowTcp.GetStream();
+        await using var slowStream = await SecureTransport.HandshakeClientAsync(slowTcp.GetStream(), server.Password, default);
         await ControlFraming.WriteAsync(slowStream, ControlMessage.CreateJoinRequest("Slow"), default);
 
         // Concurrently broadcast chat messages while slow peer hasn't drained yet
@@ -353,7 +355,7 @@ public class SecurityAndRaceTests
 
         using var brokenTcp = new TcpClient();
         await brokenTcp.ConnectAsync(IPAddress.Loopback, server.BoundPort);
-        var stream = brokenTcp.GetStream();
+        await using var stream = await SecureTransport.HandshakeClientAsync(brokenTcp.GetStream(), server.Password, default);
         await ControlFraming.WriteAsync(stream, ControlMessage.CreateJoinRequest("Broken"), default);
         var accepted = await ControlFraming.ReadAsync(stream, default);
         Assert.NotNull(accepted);

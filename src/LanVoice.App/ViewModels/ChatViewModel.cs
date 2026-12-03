@@ -830,24 +830,54 @@ public sealed class ChatViewModel : ObservableObject
         await Task.WhenAll(tasks);
     }
 
+    public void SendErrorStatus(string message) => _setStatus(message);
+
     public async Task SendImageAsync(BitmapSource image)
     {
-        Directory.CreateDirectory(_outgoingDir);
-        string path = Path.Combine(_outgoingDir, $"Изображение_{DateTime.Now:yyyy-MM-dd_HH-mm-ss}.png");
-        await Task.Run(() =>
+        if (!CanChat)
         {
+            _setStatus("Сначала войдите в комнату.");
+            return;
+        }
+
+        Directory.CreateDirectory(_outgoingDir);
+        string path = Path.Combine(_outgoingDir, $"Изображение_{DateTime.Now:yyyy-MM-dd_HH-mm-ss}_{Guid.NewGuid().ToString("N")[..6]}.png");
+
+        // Clipboard.GetImage() returns an unfrozen UI-thread InteropBitmap; encode to memory on UI thread
+        // (or freeze a copy) so writing to disk never crashes with cross-thread InvalidOperationException.
+        byte[] pngBytes;
+        try
+        {
+            using var ms = new MemoryStream();
             var encoder = new PngBitmapEncoder();
             encoder.Frames.Add(BitmapFrame.Create(image));
-            using var fs = File.Create(path);
-            encoder.Save(fs);
-        });
+            encoder.Save(ms);
+            pngBytes = ms.ToArray();
+        }
+        catch (Exception ex)
+        {
+            _setStatus($"Не удалось вставить изображение из буфера: {ex.Message}");
+            return;
+        }
+
+        await File.WriteAllBytesAsync(path, pngBytes);
         await SendFilesAsync([path], deleteAfterUpload: true);
     }
 
     private async Task UploadOneAsync(string path, string? caption, long? replyTo, bool deleteAfterUpload, CancellationToken ct)
     {
-        var info = new FileInfo(path);
-        var item = new UploadItem(info.Name, info.Length);
+        FileInfo info;
+        try
+        {
+            info = new FileInfo(path);
+        }
+        catch (Exception ex)
+        {
+            _setStatus($"Не удалось открыть файл: {ex.Message}");
+            return;
+        }
+
+        var item = new UploadItem(info.Name, info.Exists ? info.Length : 0);
         Uploads.Add(item);
 
         try

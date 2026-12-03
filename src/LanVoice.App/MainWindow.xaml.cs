@@ -45,6 +45,9 @@ public partial class MainWindow : Window
     private async void JoinRoom_Click(object sender, RoutedEventArgs e) => await _vm.JoinRoomAsync();
     private async void LeaveRoom_Click(object sender, RoutedEventArgs e) => await _vm.LeaveRoomAsync();
     private void CopyAddress_Click(object sender, RoutedEventArgs e) => _vm.CopyHostAddress();
+    private void GeneratePassword_Click(object sender, RoutedEventArgs e) => _vm.GenerateRoomPassword();
+    private void CopyPassword_Click(object sender, RoutedEventArgs e) => _vm.CopyRoomPassword();
+    private void TogglePasswordVisibility_Click(object sender, RoutedEventArgs e) => _vm.ToggleActivePasswordVisibility();
     private async void ToggleMute_Click(object sender, RoutedEventArgs e) => await _vm.ToggleMuteAsync();
     private void ToggleDeafen_Click(object sender, RoutedEventArgs e) => _vm.ToggleDeafen();
     private async void ToggleShare_Click(object sender, RoutedEventArgs e) => await _vm.ToggleShareAsync();
@@ -112,8 +115,10 @@ public partial class MainWindow : Window
             if (Clipboard.ContainsFileDropList())
             {
                 e.Handled = true;
-                var files = Clipboard.GetFileDropList().Cast<string>().ToList();
-                await _vm.Chat.SendFilesAsync(files);
+                var dropList = Clipboard.GetFileDropList();
+                var files = dropList?.Cast<string>().Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
+                if (files is { Count: > 0 })
+                    await _vm.Chat.SendFilesAsync(files);
             }
             else if (Clipboard.ContainsImage() && !Clipboard.ContainsText())
             {
@@ -127,19 +132,30 @@ public partial class MainWindow : Window
         {
             // Clipboard busy: fall back to the default text paste.
         }
+        catch (Exception ex)
+        {
+            _vm.Chat.SendErrorStatus($"Не удалось вставить из буфера обмена: {ex.Message}");
+        }
     }
 
     private async void AttachFile_Click(object sender, RoutedEventArgs e)
     {
-        var dialog = new OpenFileDialog
+        try
         {
-            Title = "Отправить файлы в чат",
-            Multiselect = true,
-            CheckFileExists = true
-        };
+            var dialog = new OpenFileDialog
+            {
+                Title = "Отправить файлы в чат",
+                Multiselect = true,
+                CheckFileExists = true
+            };
 
-        if (dialog.ShowDialog(this) == true)
-            await _vm.Chat.SendFilesAsync(dialog.FileNames);
+            if (dialog.ShowDialog(this) == true)
+                await _vm.Chat.SendFilesAsync(dialog.FileNames);
+        }
+        catch (Exception ex)
+        {
+            _vm.Chat.SendErrorStatus($"Не удалось прикрепить файлы: {ex.Message}");
+        }
     }
 
     private void Chat_DragOver(object sender, DragEventArgs e)
@@ -152,10 +168,17 @@ public partial class MainWindow : Window
 
     private async void Chat_Drop(object sender, DragEventArgs e)
     {
-        if (e.Data.GetData(DataFormats.FileDrop) is string[] paths && paths.Length > 0)
+        try
         {
-            e.Handled = true;
-            await _vm.Chat.SendFilesAsync(paths.Where(File.Exists).Concat(paths.Where(Directory.Exists)).ToList());
+            if (e.Data.GetData(DataFormats.FileDrop) is string[] paths && paths.Length > 0)
+            {
+                e.Handled = true;
+                await _vm.Chat.SendFilesAsync(paths.Where(File.Exists).Concat(paths.Where(Directory.Exists)).ToList());
+            }
+        }
+        catch (Exception ex)
+        {
+            _vm.Chat.SendErrorStatus($"Не удалось отправить перетащенные файлы: {ex.Message}");
         }
     }
 

@@ -265,7 +265,7 @@ public sealed partial class RoomServer
 
     // ---------------- Remote data connections ----------------
 
-    private async Task HandleDataConnectionAsync(ControlMessage hello, TcpClient tcp, NetworkStream stream, CancellationToken ct)
+    private async Task HandleDataConnectionAsync(ControlMessage hello, TcpClient tcp, Stream stream, CancellationToken ct)
     {
         if (hello.PeerId is not ushort peerId ||
             !_peers.TryGetValue(peerId, out var peer) ||
@@ -309,7 +309,7 @@ public sealed partial class RoomServer
         }
     }
 
-    private async Task HandleUploadAsync(ConnectedPeer peer, ControlMessage hello, NetworkStream stream, CancellationToken ct)
+    private async Task HandleUploadAsync(ConnectedPeer peer, ControlMessage hello, Stream stream, CancellationToken ct)
     {
         long size = hello.FileSize ?? -1;
         StoredFile stored;
@@ -351,7 +351,7 @@ public sealed partial class RoomServer
         }
     }
 
-    private async Task HandleDownloadAsync(ControlMessage hello, NetworkStream stream, CancellationToken ct)
+    private async Task HandleDownloadAsync(ControlMessage hello, Stream stream, CancellationToken ct)
     {
         if (hello.FileId == null || !_files.TryGetValue(hello.FileId, out var file))
         {
@@ -371,7 +371,7 @@ public sealed partial class RoomServer
         catch (OperationCanceledException) { }
     }
 
-    private async Task HandleStreamPublishAsync(ConnectedPeer peer, NetworkStream stream, CancellationToken ct)
+    private async Task HandleStreamPublishAsync(ConnectedPeer peer, Stream stream, CancellationToken ct)
     {
         var relay = BeginStreamRelay(peer.PeerId);
         if (relay == null)
@@ -398,7 +398,7 @@ public sealed partial class RoomServer
         }
     }
 
-    private async Task HandleStreamSubscribeAsync(ControlMessage hello, NetworkStream stream, CancellationToken ct)
+    private async Task HandleStreamSubscribeAsync(ControlMessage hello, Stream stream, CancellationToken ct)
     {
         if (hello.TargetPeerId is not ushort target || !_streams.TryGetValue(target, out var relay) || relay.IsEnded)
         {
@@ -602,7 +602,7 @@ public sealed partial class RoomServer
             progress?.Report(0);
     }
 
-    private static async Task TrySendDataRejected(NetworkStream stream, string reason, CancellationToken ct)
+    private static async Task TrySendDataRejected(Stream stream, string reason, CancellationToken ct)
     {
         try
         {

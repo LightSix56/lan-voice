@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using LanVoice.Core.Audio;
 using LanVoice.Core.Protocol;
 
@@ -95,12 +96,16 @@ public sealed partial class VoiceClient : IAsyncDisposable
 
     private ILocalServerBridge? _localBridge;
     private TcpClient? _tcp;
-    private NetworkStream? _tcpStream;
+    private Stream? _tcpStream;
     private UdpClient? _udp;
     private IPEndPoint? _remoteUdpEndPoint;
     private IPAddress? _dataBindAddress;
     private IPAddress? _dataHostAddress;
     private int _dataPort;
+    private string? _roomPassword;
+    private readonly object _voiceCipherLock = new();
+    private AesGcm? _voiceGcm;
+    private uint _c2sVoiceNonce;
     private volatile bool _isLocalStreaming;
     private volatile int _localStreamViewers;
     private readonly HashSet<long> _seenChatIds = new();
@@ -209,11 +214,20 @@ public sealed partial class VoiceClient : IAsyncDisposable
         return Task.CompletedTask;
     }
 
+    public Task ConnectRemoteAsync(
+        IPAddress bindAddress,
+        IPAddress hostAddress,
+        int port,
+        string nickname,
+        CancellationToken ct = default) =>
+        ConnectRemoteAsync(bindAddress, hostAddress, port, nickname, password: null, ct);
+
     public async Task ConnectRemoteAsync(
         IPAddress bindAddress,
         IPAddress hostAddress,
         int port,
         string nickname,
+        string? password,
         CancellationToken ct = default)
     {
         EnsureDisconnected();
@@ -227,6 +241,7 @@ public sealed partial class VoiceClient : IAsyncDisposable
         _localIsHost = false;
         _txSequence = 0;
         _txTimestamp = 0;
+        _c2sVoiceNonce = 0;
         _isLocalStreaming = false;
         lock (_seenChatIds) _seenChatIds.Clear();
 
@@ -240,31 +255,47 @@ public sealed partial class VoiceClient : IAsyncDisposable
             catch { }
         }
 
+        EncryptedRecordStream? secureStream = null;
+        AesGcm? voiceGcm = null;
         try
         {
             using var connectTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             connectTimeout.CancelAfter(TimeSpan.FromSeconds(5));
 
             await tcp.ConnectAsync(hostAddress, port, connectTimeout.Token).ConfigureAwait(false);
-            var stream = tcp.GetStream();
+            var rawStream = tcp.GetStream();
+            secureStream = await SecureTransport.HandshakeClientAsync(rawStream, password, connectTimeout.Token).ConfigureAwait(false);
 
-            await ControlFraming.WriteAsync(stream, ControlMessage.CreateJoinRequest(_localNickname), connectTimeout.Token).ConfigureAwait(false);
-            var reply = await ControlFraming.ReadAsync(stream, connectTimeout.Token).ConfigureAwait(false);
+            await ControlFraming.WriteAsync(secureStream, ControlMessage.CreateJoinRequest(_localNickname), connectTimeout.Token).ConfigureAwait(false);
+            var reply = await ControlFraming.ReadAsync(secureStream, connectTimeout.Token).ConfigureAwait(false);
 
             if (reply == null)
                 throw new InvalidOperationException("Хост закрыл соединение до ответа.");
             if (reply.Type == ControlMessageType.JoinRejected)
                 throw new InvalidOperationException(reply.Reason ?? "Подключение отклонено хостом.");
-            if (reply.Type != ControlMessageType.JoinAccepted || !reply.PeerId.HasValue || !reply.SessionToken.HasValue)
+            if (reply.Type != ControlMessageType.JoinAccepted || !reply.PeerId.HasValue || !reply.SessionToken.HasValue || string.IsNullOrEmpty(reply.VoiceKey))
                 throw new InvalidOperationException("Некорректный ответ от хоста.");
 
+            byte[] voiceKeyBytes = Convert.FromBase64String(reply.VoiceKey);
+            if (voiceKeyBytes.Length != SecureTransport.KeyBytes)
+                throw new InvalidOperationException("Некорректный ключ шифрования голоса.");
+            voiceGcm = new AesGcm(voiceKeyBytes, AudioConstants.EncryptedVoiceTagBytes);
+            CryptographicOperations.ZeroMemory(voiceKeyBytes);
+
             _tcp = tcp;
-            _tcpStream = stream;
+            _tcpStream = secureStream;
             _udp = udp;
             _remoteUdpEndPoint = new IPEndPoint(hostAddress, port);
             _dataBindAddress = bindAddress;
             _dataHostAddress = hostAddress;
             _dataPort = port;
+            _roomPassword = password;
+            lock (_voiceCipherLock)
+            {
+                _voiceGcm?.Dispose();
+                _voiceGcm = voiceGcm;
+                voiceGcm = null;
+            }
             LocalPeerId = reply.PeerId.Value;
             _sessionToken = reply.SessionToken.Value;
             RoomId = reply.RoomId ?? "";
@@ -290,6 +321,8 @@ public sealed partial class VoiceClient : IAsyncDisposable
         }
         catch
         {
+            voiceGcm?.Dispose();
+            secureStream?.Dispose();
             tcp.Dispose();
             udp.Dispose();
             throw;
@@ -512,9 +545,9 @@ public sealed partial class VoiceClient : IAsyncDisposable
         if (_udp == null || _remoteUdpEndPoint == null)
             return;
 
-        byte[] datagram = new byte[AudioConstants.VoiceHeaderBytes + opusPayload.Length];
-        VoicePacketCodec.Write(datagram, LocalPeerId, _sessionToken, seq, ts, opusPayload);
-        _ = SendUdpDatagramAsync(_udp, datagram, datagram.Length, _remoteUdpEndPoint);
+        byte[]? datagram = TryEncryptOutgoingVoice(seq, ts, opusPayload);
+        if (datagram != null)
+            _ = SendUdpDatagramAsync(_udp, datagram, datagram.Length, _remoteUdpEndPoint);
     }
 
     private void SendUdpKeepalive()
@@ -523,9 +556,24 @@ public sealed partial class VoiceClient : IAsyncDisposable
             return;
 
         _lastUdpSentMs = _clock.ElapsedMilliseconds;
-        byte[] datagram = new byte[AudioConstants.VoiceHeaderBytes];
-        VoicePacketCodec.Write(datagram, LocalPeerId, _sessionToken, 0, 0, ReadOnlySpan<byte>.Empty);
-        _ = SendUdpDatagramAsync(_udp, datagram, datagram.Length, _remoteUdpEndPoint);
+        byte[]? datagram = TryEncryptOutgoingVoice(0, 0, ReadOnlySpan<byte>.Empty);
+        if (datagram != null)
+            _ = SendUdpDatagramAsync(_udp, datagram, datagram.Length, _remoteUdpEndPoint);
+    }
+
+    private byte[]? TryEncryptOutgoingVoice(uint seq, uint ts, ReadOnlySpan<byte> opusPayload)
+    {
+        lock (_voiceCipherLock)
+        {
+            if (_voiceGcm == null)
+                return null;
+            uint nonce = Interlocked.Increment(ref _c2sVoiceNonce);
+            byte[] datagram = new byte[AudioConstants.EncryptedVoiceOverheadBytes + opusPayload.Length];
+            VoicePacketCodec.WriteEncrypted(
+                datagram, _voiceGcm, isServerToClient: false,
+                LocalPeerId, _sessionToken, seq, ts, nonce, opusPayload);
+            return datagram;
+        }
     }
 
     private static async Task SendUdpDatagramAsync(UdpClient udp, byte[] datagram, int length, IPEndPoint ep)
@@ -693,12 +741,17 @@ public sealed partial class VoiceClient : IAsyncDisposable
             catch (ObjectDisposedException) { break; }
             catch (SocketException) { continue; }
 
-            // Only the room host relays voice: datagrams from any other source are ignored,
-            // otherwise anyone on the network could inject audio.
+            // Only the room host relays voice: datagrams from any other source or with invalid AES-GCM tag are ignored.
             if (_remoteUdpEndPoint == null || !res.RemoteEndPoint.Equals(_remoteUdpEndPoint))
                 continue;
 
-            if (VoicePacketCodec.TryParse(res.Buffer, out var packet))
+            VoicePacket packet = default;
+            bool decrypted;
+            lock (_voiceCipherLock)
+            {
+                decrypted = _voiceGcm != null && VoicePacketCodec.TryDecrypt(res.Buffer, _voiceGcm, isServerToClient: true, out packet);
+            }
+            if (decrypted && packet.SessionToken == _sessionToken)
                 OnVoicePacketReceived(packet);
         }
     }
@@ -816,6 +869,12 @@ public sealed partial class VoiceClient : IAsyncDisposable
         _tcp = null;
         _tcpStream = null;
         _udp = null;
+        _roomPassword = null;
+        lock (_voiceCipherLock)
+        {
+            _voiceGcm?.Dispose();
+            _voiceGcm = null;
+        }
 
         foreach (var peer in _remotePeers.Values)
             peer.Dispose();

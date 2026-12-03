@@ -8,6 +8,8 @@ public sealed class AppSettings
     public string Nickname { get; set; } = Environment.UserName;
     public string LastHostAddress { get; set; } = "";
     public int Port { get; set; } = AudioConstants.DefaultPort;
+    public string RoomPassword { get; set; } = "";
+    public string JoinPassword { get; set; } = "";
     public string? InputDeviceId { get; set; }
     public string? OutputDeviceId { get; set; }
     public int VadThresholdPercent { get; set; } = 15;

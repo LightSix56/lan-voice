@@ -159,11 +159,11 @@ public class MainWindowEndToEndTests
             await vm.CreateRoomAsync();
             Assert.True(vm.IsInRoom, vm.StatusMessage);
 
-            // ---- two guests join ----
+            // ---- two guests join (using host's room password) ----
             await using var petya = new VoiceClient();
-            await petya.ConnectRemoteAsync(IPAddress.Loopback, IPAddress.Loopback, port, "Петя");
+            await petya.ConnectRemoteAsync(IPAddress.Loopback, IPAddress.Loopback, port, "Петя", vm.HostPasswordInput);
             await using var anya = new VoiceClient();
-            await anya.ConnectRemoteAsync(IPAddress.Loopback, IPAddress.Loopback, port, "Аня");
+            await anya.ConnectRemoteAsync(IPAddress.Loopback, IPAddress.Loopback, port, "Аня", vm.HostPasswordInput);
             await WaitUntil(() => vm.Participants.Count == 3, "host sees both guests");
             Assert.All(vm.Participants, p => Assert.False(string.IsNullOrEmpty(p.Initials)));
 

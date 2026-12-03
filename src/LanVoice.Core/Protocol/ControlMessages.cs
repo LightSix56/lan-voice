@@ -91,13 +91,14 @@ public sealed record ControlMessage(
     string? Emoji = null,
     bool? IsSticker = null,
     int? ViewerCount = null,
-    string? RoomId = null)
+    string? RoomId = null,
+    string? VoiceKey = null)
 {
     public static ControlMessage CreateJoinRequest(string nickname) =>
         new(ControlMessageType.JoinRequest, ProtocolVersion: AudioConstants.ProtocolVersion, Nickname: nickname);
 
-    public static ControlMessage CreateJoinAccepted(ushort peerId, uint sessionToken, List<PeerInfo> peers, string? roomId = null) =>
-        new(ControlMessageType.JoinAccepted, PeerId: peerId, SessionToken: sessionToken, Peers: peers, RoomId: roomId);
+    public static ControlMessage CreateJoinAccepted(ushort peerId, uint sessionToken, List<PeerInfo> peers, string? roomId = null, string? voiceKey = null) =>
+        new(ControlMessageType.JoinAccepted, PeerId: peerId, SessionToken: sessionToken, Peers: peers, RoomId: roomId, VoiceKey: voiceKey);
 
     public static ControlMessage CreateJoinRejected(string reason) =>
         new(ControlMessageType.JoinRejected, Reason: reason);

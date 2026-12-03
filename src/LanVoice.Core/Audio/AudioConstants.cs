@@ -10,8 +10,12 @@ public static class AudioConstants
     public const int DefaultPort = 7777;
     public const int MaxUdpPacketBytes = 1500;
     public const int VoiceHeaderBytes = 16;
+    public const int EncryptedVoiceHeaderBytes = 20;
+    public const int EncryptedVoiceTagBytes = 16;
+    public const int EncryptedVoiceOverheadBytes = EncryptedVoiceHeaderBytes + EncryptedVoiceTagBytes; // 36
     public const int MaxOpusPayloadBytes = 1400;
     public const int MaxControlFrameBytes = 65536;
-    public const int ProtocolVersion = 3;
-    public const ushort VoicePacketMagic = 0x4C56; // "LV"
+    public const int ProtocolVersion = 4;
+    public const ushort VoicePacketMagic = 0x4C56; // "LV" (legacy)
+    public const ushort EncryptedVoicePacketMagic = 0x4C57; // "LW" (AES-256-GCM)
 }

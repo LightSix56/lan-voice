@@ -190,7 +190,7 @@ public sealed class ChatAndDataTests : IAsyncLifetime
         var a = await JoinAsync("Аня");
         using var tcp = new TcpClient();
         await tcp.ConnectAsync(IPAddress.Loopback, _server.BoundPort);
-        var stream = tcp.GetStream();
+        await using var stream = await SecureTransport.HandshakeClientAsync(tcp.GetStream(), _server.Password, default);
         await ControlFraming.WriteAsync(stream, ControlMessage.CreateDataHello(DataPurpose.Upload, a.LocalPeerId, 12345, fileName: "x", fileSize: 1), default);
         var reply = await ControlFraming.ReadAsync(stream, default);
         Assert.Equal(ControlMessageType.DataRejected, reply!.Type);
@@ -201,7 +201,7 @@ public sealed class ChatAndDataTests : IAsyncLifetime
     {
         using var tcp = new TcpClient();
         await tcp.ConnectAsync(IPAddress.Loopback, _server.BoundPort);
-        var stream = tcp.GetStream();
+        await using var stream = await SecureTransport.HandshakeClientAsync(tcp.GetStream(), _server.Password, default);
         await ControlFraming.WriteAsync(stream, new ControlMessage(ControlMessageType.JoinRequest, ProtocolVersion: 1, Nickname: "old"), default);
         var reply = await ControlFraming.ReadAsync(stream, default);
         Assert.Equal(ControlMessageType.JoinRejected, reply!.Type);

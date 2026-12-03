@@ -106,9 +106,9 @@ public sealed partial class VoiceClient
             DataPurpose.Upload, LocalPeerId, _sessionToken,
             fileName: info.Name, fileSize: info.Length, text: text, isSticker: isSticker, replyToId: replyToId);
 
-        var (tcp, _) = await OpenDataConnectionAsync(hello, ct).ConfigureAwait(false);
+        var (tcp, stream, _) = await OpenDataConnectionAsync(hello, ct).ConfigureAwait(false);
         using var _tcpScope = tcp;
-        var stream = tcp.GetStream();
+        await using var _streamScope = stream;
 
         await using (var src = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 81920, useAsync: true))
         {
@@ -148,13 +148,13 @@ public sealed partial class VoiceClient
             else
             {
                 var hello = ControlMessage.CreateDataHello(DataPurpose.Download, LocalPeerId, _sessionToken, fileId: fileId);
-                var (tcp, accepted) = await OpenDataConnectionAsync(hello, ct).ConfigureAwait(false);
+                var (tcp, stream, accepted) = await OpenDataConnectionAsync(hello, ct).ConfigureAwait(false);
                 using var _tcpScope = tcp;
+                await using var _streamScope = stream;
                 if (accepted.FileSize is not long size || size < 0)
                     throw new InvalidDataException("Хост не сообщил размер файла.");
 
                 var byteProgress = progress == null ? null : new Progress<long>(done => progress.Report((double)done / Math.Max(1, size)));
-                var stream = tcp.GetStream();
                 await using (var dst = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
                 {
                     await RoomServer.CopyExactAsync(stream, dst, size, byteProgress, ct, DataIdleTimeout).ConfigureAwait(false);
@@ -179,8 +179,8 @@ public sealed partial class VoiceClient
             return new LocalScreenShare(bridge.StartLocalStream());
 
         var hello = ControlMessage.CreateDataHello(DataPurpose.StreamPublish, LocalPeerId, _sessionToken);
-        var (tcp, _) = await OpenDataConnectionAsync(hello, ct).ConfigureAwait(false);
-        return new RemoteScreenShare(tcp);
+        var (tcp, stream, _) = await OpenDataConnectionAsync(hello, ct).ConfigureAwait(false);
+        return new RemoteScreenShare(tcp, stream);
     }
 
     /// <summary>
@@ -227,9 +227,9 @@ public sealed partial class VoiceClient
         }
 
         var hello = ControlMessage.CreateDataHello(DataPurpose.StreamSubscribe, LocalPeerId, _sessionToken, targetPeerId: publisherPeerId);
-        var (tcp, _) = await OpenDataConnectionAsync(hello, ct).ConfigureAwait(false);
+        var (tcp, stream, _) = await OpenDataConnectionAsync(hello, ct).ConfigureAwait(false);
         using var _tcpScope = tcp;
-        var stream = tcp.GetStream();
+        await using var _streamScope = stream;
         using var reg2 = ct.Register(() => { try { tcp.Dispose(); } catch { } });
 
         try
@@ -254,22 +254,25 @@ public sealed partial class VoiceClient
         ct.ThrowIfCancellationRequested();
     }
 
-    private async Task<(TcpClient Tcp, ControlMessage Accepted)> OpenDataConnectionAsync(ControlMessage hello, CancellationToken ct)
+    private async Task<(TcpClient Tcp, EncryptedRecordStream Stream, ControlMessage Accepted)> OpenDataConnectionAsync(ControlMessage hello, CancellationToken ct)
     {
         if (!_isConnected || _dataBindAddress == null || _dataHostAddress == null)
             throw new InvalidOperationException("Нет подключения к комнате.");
 
         var tcp = BindTcpClient(_dataBindAddress);
         tcp.NoDelay = true;
+        EncryptedRecordStream? secureStream = null;
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(DataConnectTimeout);
 
             await tcp.ConnectAsync(_dataHostAddress, _dataPort, timeout.Token).ConfigureAwait(false);
-            var stream = tcp.GetStream();
-            await ControlFraming.WriteAsync(stream, hello, timeout.Token).ConfigureAwait(false);
-            var reply = await ControlFraming.ReadAsync(stream, timeout.Token).ConfigureAwait(false);
+            var rawStream = tcp.GetStream();
+            secureStream = await SecureTransport.HandshakeClientAsync(rawStream, _roomPassword, timeout.Token).ConfigureAwait(false);
+
+            await ControlFraming.WriteAsync(secureStream, hello, timeout.Token).ConfigureAwait(false);
+            var reply = await ControlFraming.ReadAsync(secureStream, timeout.Token).ConfigureAwait(false);
 
             if (reply == null)
                 throw new IOException("Хост закрыл соединение.");
@@ -278,10 +281,11 @@ public sealed partial class VoiceClient
             if (reply.Type != ControlMessageType.DataAccepted)
                 throw new InvalidDataException("Некорректный ответ хоста.");
 
-            return (tcp, reply);
+            return (tcp, secureStream, reply);
         }
         catch
         {
+            secureStream?.Dispose();
             tcp.Dispose();
             throw;
         }
@@ -337,15 +341,15 @@ public sealed partial class VoiceClient
     private sealed class RemoteScreenShare : IScreenShareSession
     {
         private readonly TcpClient _tcp;
-        private readonly NetworkStream _stream;
+        private readonly Stream _stream;
         private readonly CancellationTokenSource _cts = new();
         private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly MediaQueue _queue = new(maxAudioPackets: 50);
 
-        public RemoteScreenShare(TcpClient tcp)
+        public RemoteScreenShare(TcpClient tcp, Stream stream)
         {
             _tcp = tcp;
-            _stream = tcp.GetStream();
+            _stream = stream;
 
             // The host never sends anything after DataAccepted: a completed read means it closed the share.
             _ = Task.Run(async () =>
@@ -391,6 +395,7 @@ public sealed partial class VoiceClient
             {
                 _queue.Complete();
                 try { _cts.Cancel(); } catch (ObjectDisposedException) { }
+                try { _stream.Dispose(); } catch { }
                 try { _tcp.Dispose(); } catch { }
             }
         }

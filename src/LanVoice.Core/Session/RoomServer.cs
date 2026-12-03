@@ -30,7 +30,7 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
         public volatile int StreamViewers;
         public DateTime LastTypingUtc { get; set; } = DateTime.MinValue;
         public TcpClient? Tcp { get; init; }
-        public NetworkStream? Stream { get; init; }
+        public Stream? Stream { get; init; }
         public Channel<ControlMessage>? Outbound { get; init; }
         public Task? WriterTask { get; set; }
         public IPEndPoint? UdpEndPoint { get; set; }
@@ -38,12 +38,60 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
         public Action<ControlMessage>? LocalControlSink { get; init; }
         public Action<VoicePacket>? LocalVoiceSink { get; init; }
         public ConcurrentDictionary<TcpClient, byte> DataConnections { get; } = new();
+        public AesGcm? VoiceGcm { get; init; }
+        public object VoiceCipherLock { get; } = new();
+        private bool _voiceDisposed;
+        private uint _s2cVoiceNonce;
+
+        public uint NextS2CNonce() => Interlocked.Increment(ref _s2cVoiceNonce);
+
+        public bool TryDecryptVoice(ReadOnlySpan<byte> datagram, out VoicePacket packet)
+        {
+            packet = default;
+            lock (VoiceCipherLock)
+            {
+                if (_voiceDisposed || VoiceGcm == null)
+                    return false;
+                return VoicePacketCodec.TryDecrypt(datagram, VoiceGcm, isServerToClient: false, out packet);
+            }
+        }
+
+        public byte[]? TryEncryptVoice(VoicePacket parsedPacket)
+        {
+            lock (VoiceCipherLock)
+            {
+                if (_voiceDisposed || VoiceGcm == null)
+                    return null;
+                byte[] datagram = new byte[AudioConstants.EncryptedVoiceOverheadBytes + parsedPacket.OpusPayload.Length];
+                VoicePacketCodec.WriteEncrypted(
+                    datagram, VoiceGcm, isServerToClient: true,
+                    parsedPacket.PeerId, SessionToken,
+                    parsedPacket.Sequence, parsedPacket.TimestampSamples,
+                    NextS2CNonce(), parsedPacket.OpusPayload.Span);
+                return datagram;
+            }
+        }
+
+        public void DisposeVoiceCipher()
+        {
+            lock (VoiceCipherLock)
+            {
+                if (_voiceDisposed)
+                    return;
+                _voiceDisposed = true;
+                VoiceGcm?.Dispose();
+            }
+        }
 
         public PeerInfo ToPeerInfo() => new(PeerId, Nickname, IsHost, IsMuted, IsStreaming, IsStreaming ? StreamViewers : 0);
     }
 
     private readonly IPAddress _bindAddress;
     private readonly int _requestedPort;
+    private readonly string _password;
+    private readonly byte[] _roomSalt;
+    private readonly byte[] _roomPsk;
+    private readonly AuthRateLimiter _rateLimiter = new();
     private readonly ConcurrentDictionary<ushort, ConnectedPeer> _peers = new();
     private readonly object _idLock = new();
     private ushort _nextPeerId = 2;
@@ -58,14 +106,19 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
     private Task? _udpReceiveLoop;
     private Task? _watchdogLoop;
 
-    public RoomServer(IPAddress bindAddress, int port = AudioConstants.DefaultPort, string? storageDirectory = null)
+    public RoomServer(IPAddress bindAddress, int port = AudioConstants.DefaultPort, string? storageDirectory = null, string? password = null)
     {
         _bindAddress = bindAddress;
         _requestedPort = port;
+        _password = password ?? string.Empty;
+        _roomSalt = SecureTransport.GenerateSalt();
+        _roomPsk = SecureTransport.DeriveRoomPsk(_password, _roomSalt);
         _storageDirectory = storageDirectory ?? Path.Combine(Path.GetTempPath(), "LanVoice", "room-" + Guid.NewGuid().ToString("N"));
     }
 
     public IPAddress BindAddress => _bindAddress;
+    public bool HasPassword => !string.IsNullOrEmpty(_password);
+    public string Password => _password;
 
     /// <summary>Unique per server instance: lets clients tell a restarted room from a short network drop.</summary>
     public string RoomId { get; } = Guid.NewGuid().ToString("N");
@@ -204,10 +257,8 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
         if (packet.IsKeepalive)
             return;
 
-        // Session tokens are never forwarded: other peers must not learn them.
-        byte[] raw = new byte[AudioConstants.VoiceHeaderBytes + packet.OpusPayload.Length];
-        VoicePacketCodec.Write(raw, 1, 0, packet.Sequence, packet.TimestampSamples, packet.OpusPayload.Span);
-        ForwardVoiceToOthers(senderPeerId: 1, raw, packet with { SessionToken = 0 });
+        // Each remote peer receives an individually AES-256-GCM encrypted packet under its own VoiceKey.
+        ForwardVoiceToOthers(senderPeerId: 1, packet with { SessionToken = 0 });
     }
 
     public void LeaveLocal() => _ = RemovePeerAsync(1);
@@ -243,13 +294,22 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
         bool handshakePending = true;
         try
         {
-            await using var stream = tcp.GetStream();
+            await using var rawStream = tcp.GetStream();
+            var remoteIp = (tcp.Client.RemoteEndPoint as IPEndPoint)?.Address;
+            EncryptedRecordStream? encryptedStream;
             ControlMessage? first;
             using (var joinTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
                 joinTimeout.CancelAfter(TimeSpan.FromSeconds(5));
-                first = await ControlFraming.ReadAsync(stream, joinTimeout.Token).ConfigureAwait(false);
+                encryptedStream = await SecureTransport.HandshakeServerAsync(
+                    rawStream, _roomSalt, _roomPsk, remoteIp, _rateLimiter, joinTimeout.Token).ConfigureAwait(false);
+                if (encryptedStream == null)
+                    return;
+
+                first = await ControlFraming.ReadAsync(encryptedStream, joinTimeout.Token).ConfigureAwait(false);
             }
+
+            await using var stream = encryptedStream;
 
             Interlocked.Decrement(ref _pendingHandshakes);
             handshakePending = false;
@@ -288,6 +348,11 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
                         FullMode = BoundedChannelFullMode.Wait,
                         SingleReader = true
                     });
+                    byte[] voiceKey = SecureTransport.GenerateVoiceKey();
+                    var voiceGcm = new AesGcm(voiceKey, AudioConstants.EncryptedVoiceTagBytes);
+                    string voiceKeyBase64 = Convert.ToBase64String(voiceKey);
+                    CryptographicOperations.ZeroMemory(voiceKey);
+
                     peer = new ConnectedPeer
                     {
                         PeerId = newId,
@@ -296,14 +361,15 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
                         IsHost = false,
                         Tcp = tcp,
                         Stream = stream,
-                        Outbound = outbound
+                        Outbound = outbound,
+                        VoiceGcm = voiceGcm
                     };
                     var allPeers = _peers.Values
                         .Append(peer)
                         .OrderBy(p => p.PeerId)
                         .Select(p => p.ToPeerInfo())
                         .ToList();
-                    outbound.Writer.TryWrite(ControlMessage.CreateJoinAccepted(peer.PeerId, peer.SessionToken, allPeers, RoomId));
+                    outbound.Writer.TryWrite(ControlMessage.CreateJoinAccepted(peer.PeerId, peer.SessionToken, allPeers, RoomId, voiceKeyBase64));
                     foreach (var chat in SnapshotChatHistory())
                         outbound.Writer.TryWrite(ControlMessage.CreateChatMessage(chat));
 
@@ -378,6 +444,7 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
             return;
 
         removed.Outbound?.Writer.TryComplete();
+        removed.DisposeVoiceCipher();
         removed.Tcp?.Dispose();
         foreach (var data in removed.DataConnections.Keys)
             data.Dispose();
@@ -451,10 +518,13 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
             catch (ObjectDisposedException) { break; }
             catch (SocketException) { continue; }
 
-            if (!VoicePacketCodec.TryParse(result.Buffer, out var packet))
+            if (!VoicePacketCodec.TryPeekEncryptedHeader(result.Buffer, out ushort senderId, out uint sessionToken))
                 continue;
 
-            if (!_peers.TryGetValue(packet.PeerId, out var sender) || sender.IsHost || sender.SessionToken != packet.SessionToken)
+            if (!_peers.TryGetValue(senderId, out var sender) || sender.IsHost || sender.SessionToken != sessionToken)
+                continue;
+
+            if (!sender.TryDecryptVoice(result.Buffer, out var packet))
                 continue;
 
             sender.UdpEndPoint = result.RemoteEndPoint;
@@ -463,14 +533,11 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
             if (packet.IsKeepalive)
                 continue;
 
-            // Strip the sender's session token before forwarding: otherwise any participant
-            // could reuse it to impersonate the sender and redirect its UDP route.
-            BinaryPrimitives.WriteUInt32LittleEndian(result.Buffer.AsSpan(4), 0);
-            ForwardVoiceToOthers(sender.PeerId, result.Buffer, packet with { SessionToken = 0 });
+            ForwardVoiceToOthers(sender.PeerId, packet with { SessionToken = 0 });
         }
     }
 
-    private void ForwardVoiceToOthers(ushort senderPeerId, byte[] rawDatagram, VoicePacket parsedPacket)
+    private void ForwardVoiceToOthers(ushort senderPeerId, VoicePacket parsedPacket)
     {
         foreach (var kvp in _peers)
         {
@@ -485,7 +552,9 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
             }
             else if (target.UdpEndPoint is IPEndPoint ep && _udpClient != null)
             {
-                _ = SendUdpDatagramAsync(_udpClient, rawDatagram, rawDatagram.Length, ep);
+                byte[]? encrypted = target.TryEncryptVoice(parsedPacket);
+                if (encrypted != null)
+                    _ = SendUdpDatagramAsync(_udpClient, encrypted, encrypted.Length, ep);
             }
         }
     }
@@ -600,7 +669,7 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
         return cleaned.Length <= MaxNicknameLength ? cleaned : cleaned[..MaxNicknameLength].TrimEnd();
     }
 
-    private static async Task TrySendRejected(NetworkStream stream, string reason, CancellationToken ct)
+    private static async Task TrySendRejected(Stream stream, string reason, CancellationToken ct)
     {
         try
         {
@@ -638,6 +707,7 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
 
         foreach (var peer in _peers.Values)
         {
+            peer.DisposeVoiceCipher();
             peer.Tcp?.Dispose();
             foreach (var data in peer.DataConnections.Keys)
                 data.Dispose();
