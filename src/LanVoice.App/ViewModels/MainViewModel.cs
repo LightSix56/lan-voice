@@ -219,6 +219,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         _joinPasswordInput = _settings.JoinPassword;
         _vadThresholdPercent = Math.Clamp(_settings.VadThresholdPercent, 0, 100);
         _voiceClient.VadThresholdPercent = _vadThresholdPercent;
+        _voiceClient.AutoGainEnabled = _settings.AutoGainEnabled;
+        _voiceClient.AutoGainTargetPercent = Math.Clamp(_settings.AutoGainTargetPercent, 50, 250);
         Chat.LocalNickname = _nickname;
 
         // Settings are written once typing/dragging pauses, not on every keystroke or slider tick.
@@ -546,6 +548,34 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             OnPropertyChanged();
         }
     }
+
+    public bool AutoGainEnabled
+    {
+        get => _settings.AutoGainEnabled;
+        set
+        {
+            _settings.AutoGainEnabled = value;
+            _voiceClient.AutoGainEnabled = value;
+            SaveSettings();
+            OnPropertyChanged();
+        }
+    }
+
+    public int AutoGainTargetPercent
+    {
+        get => Math.Clamp(_settings.AutoGainTargetPercent, 50, 250);
+        set
+        {
+            int clamped = Math.Clamp(value, 50, 250);
+            _settings.AutoGainTargetPercent = clamped;
+            _voiceClient.AutoGainTargetPercent = clamped;
+            SaveSettings();
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(AutoGainTargetLabel));
+        }
+    }
+
+    public string AutoGainTargetLabel => $"Целевая громкость автоуровня: {AutoGainTargetPercent}%";
 
     public bool SoundsEnabled
     {

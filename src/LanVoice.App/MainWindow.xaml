@@ -482,6 +482,12 @@
 
                             <CheckBox Content="Шумоподавление микрофона" IsChecked="{Binding NoiseSuppression}"
                                       ToolTip="Убирает ровный фоновый шум: вентилятор, гул. Немного меняет тембр голоса."/>
+                            <CheckBox Content="Автовыравнивание громкости собеседников (AGC)" IsChecked="{Binding AutoGainEnabled}"
+                                      ToolTip="Автоматически подтягивает тихие микрофоны друзей и приглушает слишком громкие до единого комфортного уровня."/>
+                            <StackPanel Visibility="{Binding AutoGainEnabled, Converter={StaticResource BoolToVis}}" Margin="0,2,0,6">
+                                <TextBlock Text="{Binding AutoGainTargetLabel}" Foreground="#94A3B8" FontSize="11" Margin="0,0,0,2"/>
+                                <Slider Minimum="50" Maximum="250" Value="{Binding AutoGainTargetPercent}"/>
+                            </StackPanel>
                             <CheckBox Content="Звуки уведомлений" IsChecked="{Binding SoundsEnabled}"
                                       ToolTip="Вход/выход участников, сообщения, упоминания, начало трансляции"/>
                         </StackPanel>

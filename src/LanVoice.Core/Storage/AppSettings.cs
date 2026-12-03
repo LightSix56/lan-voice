@@ -17,6 +17,8 @@ public sealed class AppSettings
     public bool ShareAudio { get; set; } = true;
     public double StreamVolumePercent { get; set; } = 100;
     public bool NoiseSuppression { get; set; }
+    public bool AutoGainEnabled { get; set; } = true;
+    public int AutoGainTargetPercent { get; set; } = 100;
     public bool SoundsEnabled { get; set; } = true;
     public bool PushToTalk { get; set; }
     public int PushToTalkKey { get; set; } = 0x56; // V

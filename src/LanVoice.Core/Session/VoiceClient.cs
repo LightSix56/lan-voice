@@ -35,6 +35,7 @@ public sealed partial class VoiceClient : IAsyncDisposable
         public long LastVoiceTickMs { get; set; } = -1;
         public JitterBuffer Jitter { get; } = new();
         public OpusCodec Decoder { get; } = new();
+        public VoiceAutoGain AutoGain { get; } = new();
         public float[] ScratchFrame { get; } = new float[AudioConstants.FrameSamples];
 
         public bool DecodeFrame(byte[] payload) => DecodeCore(payload, decodeFec: false, plc: false);
@@ -132,6 +133,22 @@ public sealed partial class VoiceClient : IAsyncDisposable
     private volatile bool _pushToTalkEnabled;
     private volatile bool _pushToTalkPressed;
     private int _pttTailFrames;
+    private volatile bool _autoGainEnabled = true;
+    private volatile int _autoGainTargetPercent = 100;
+
+    /// <summary>When true, each remote participant's decoded voice is automatically leveled toward <see cref="AutoGainTargetPercent"/>.</summary>
+    public bool AutoGainEnabled
+    {
+        get => _autoGainEnabled;
+        set => _autoGainEnabled = value;
+    }
+
+    /// <summary>Target loudness for automatic voice leveling (50..250%, default 100%).</summary>
+    public int AutoGainTargetPercent
+    {
+        get => _autoGainTargetPercent;
+        set => _autoGainTargetPercent = Math.Clamp(value, 50, 250);
+    }
 
     /// <summary>Frames (20 ms each) still transmitted after the push-to-talk key is released.</summary>
     public const int PushToTalkReleaseTailFrames = 10;
@@ -504,26 +521,25 @@ public sealed partial class VoiceClient : IAsyncDisposable
 
         lock (_mixLock)
         {
+            bool autoGain = _autoGainEnabled;
+            int targetPercent = _autoGainTargetPercent;
             _mixInputs.Clear();
             foreach (var peer in _remotePeers.Values)
             {
                 var pop = peer.Jitter.PopNext();
-                switch (pop.Status)
+                bool decoded = pop.Status switch
                 {
-                    case JitterPopStatus.Frame when pop.Payload != null:
-                        if (peer.DecodeFrame(pop.Payload))
-                            _mixInputs.Add(new MixerInput(peer.ScratchFrame, peer.Volume));
-                        break;
+                    JitterPopStatus.Frame when pop.Payload != null => peer.DecodeFrame(pop.Payload),
+                    JitterPopStatus.MissingWithFec when pop.NextPayloadForFec != null => peer.DecodeFecFrame(pop.NextPayloadForFec),
+                    JitterPopStatus.Missing => peer.DecodePlcFrame(),
+                    _ => false
+                };
 
-                    case JitterPopStatus.MissingWithFec when pop.NextPayloadForFec != null:
-                        if (peer.DecodeFecFrame(pop.NextPayloadForFec))
-                            _mixInputs.Add(new MixerInput(peer.ScratchFrame, peer.Volume));
-                        break;
-
-                    case JitterPopStatus.Missing:
-                        if (peer.DecodePlcFrame())
-                            _mixInputs.Add(new MixerInput(peer.ScratchFrame, peer.Volume));
-                        break;
+                if (decoded)
+                {
+                    if (autoGain)
+                        peer.AutoGain.ProcessInPlace(peer.ScratchFrame, targetPercent);
+                    _mixInputs.Add(new MixerInput(peer.ScratchFrame, peer.Volume));
                 }
             }
 
