@@ -40,6 +40,7 @@ internal sealed class DxgiScreenCapturer : IDisposable
     public int Height => _monitor.Height;
     public ID3D11Device Device => _device ?? throw new ObjectDisposedException(nameof(DxgiScreenCapturer));
     public ID3D11Texture2D? Texture => _renderTexture;
+    public bool HasFrame => _hasDesktopFrame;
 
     private void Initialize()
     {
@@ -177,7 +178,7 @@ internal sealed class DxgiScreenCapturer : IDisposable
                 }
             }
         }
-        catch (SharpGenException ex) when (ex.ResultCode.Code == DXGI_ERROR_ACCESS_LOST)
+        catch (SharpGenException)
         {
             accessLost = true;
             return false;
@@ -190,19 +191,27 @@ internal sealed class DxgiScreenCapturer : IDisposable
         if (!desktopUpdated && !cursorMoved)
             return false;
 
-        _context.CopyResource(_renderTexture, _desktopCopy);
-        if (cursorVisible && hCursor != IntPtr.Zero)
+        try
         {
-            using var surf = _renderTexture.QueryInterface<IDXGISurface1>();
-            IntPtr hdc = surf.GetDC(false);
-            try
+            _context.CopyResource(_renderTexture, _desktopCopy);
+            if (cursorVisible && hCursor != IntPtr.Zero)
             {
-                DrawIconEx(hdc, cx, cy, hCursor, 0, 0, 0, IntPtr.Zero, DI_NORMAL);
+                using var surf = _renderTexture.QueryInterface<IDXGISurface1>();
+                IntPtr hdc = surf.GetDC(false);
+                try
+                {
+                    DrawIconEx(hdc, cx, cy, hCursor, 0, 0, 0, IntPtr.Zero, DI_NORMAL);
+                }
+                finally
+                {
+                    surf.ReleaseDC(null);
+                }
             }
-            finally
-            {
-                surf.ReleaseDC(null);
-            }
+        }
+        catch (SharpGenException)
+        {
+            accessLost = true;
+            return false;
         }
 
         return true;

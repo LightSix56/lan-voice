@@ -11,7 +11,7 @@ public sealed partial class RoomServer
     public const long MaxStickerBytes = 4L * 1024 * 1024;
     public const int MaxDataConnectionsPerPeer = 8;
     private static readonly TimeSpan DataIdleTimeout = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan StreamWriteTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan StreamWriteTimeout = TimeSpan.FromSeconds(20);
 
     private static readonly string[] ImageExtensions =
         [".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tif", ".tiff", ".ico"];
@@ -330,7 +330,8 @@ public sealed partial class RoomServer
 
             await using (var dst = new FileStream(stored.Path, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 81920, useAsync: true))
             {
-                await CopyExactAsync(stream, dst, size, progress: null, ct, DataIdleTimeout).ConfigureAwait(false);
+                var touchProgress = new Progress<long>(_ => peer.Touch());
+                await CopyExactAsync(stream, dst, size, touchProgress, ct, DataIdleTimeout).ConfigureAwait(false);
             }
 
             var attachment = CommitFile(stored, hello.IsSticker == true);
@@ -389,6 +390,7 @@ public sealed partial class RoomServer
                 var frame = await BinaryFraming.ReadFrameAsync(stream, ct).ConfigureAwait(false);
                 if (frame == null)
                     break;
+                peer.Touch();
                 relay.Publish(frame); // unknown kinds are ignored by the relay
             }
         }

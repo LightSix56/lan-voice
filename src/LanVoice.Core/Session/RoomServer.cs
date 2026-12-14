@@ -17,7 +17,9 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
     public const int ChatHistorySize = 100;
     private const int MaxPendingHandshakes = 16;
     private const int ControlQueueCapacity = 512;
-    private static readonly TimeSpan ControlWriteTimeout = TimeSpan.FromSeconds(10);
+    private const long PeerWatchdogTimeoutMs = 18_000;
+    private static readonly TimeSpan ControlWriteTimeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan JoinHandshakeTimeout = TimeSpan.FromSeconds(10);
 
     private sealed class ConnectedPeer
     {
@@ -34,7 +36,9 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
         public Channel<ControlMessage>? Outbound { get; init; }
         public Task? WriterTask { get; set; }
         public IPEndPoint? UdpEndPoint { get; set; }
-        public DateTime LastSeenUtc { get; set; } = DateTime.UtcNow;
+        private long _lastSeenMs = Environment.TickCount64;
+        public long LastSeenMs => Volatile.Read(ref _lastSeenMs);
+        public void Touch() => Volatile.Write(ref _lastSeenMs, Environment.TickCount64);
         public Action<ControlMessage>? LocalControlSink { get; init; }
         public Action<VoicePacket>? LocalVoiceSink { get; init; }
         public ConcurrentDictionary<TcpClient, byte> DataConnections { get; } = new();
@@ -284,6 +288,7 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
             }
 
             client.NoDelay = true;
+            ConfigureTcpKeepAlive(client);
             _ = Task.Run(() => HandleTcpClientAsync(client, ct), CancellationToken.None);
         }
     }
@@ -300,7 +305,7 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
             ControlMessage? first;
             using (var joinTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
-                joinTimeout.CancelAfter(TimeSpan.FromSeconds(5));
+                joinTimeout.CancelAfter(JoinHandshakeTimeout);
                 encryptedStream = await SecureTransport.HandshakeServerAsync(
                     rawStream, _roomSalt, _roomPsk, remoteIp, _rateLimiter, joinTimeout.Token).ConfigureAwait(false);
                 if (encryptedStream == null)
@@ -392,7 +397,7 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
                 if (msg == null)
                     break;
 
-                peer.LastSeenUtc = DateTime.UtcNow;
+                peer.Touch();
 
                 switch (msg.Type)
                 {
@@ -528,7 +533,7 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
                 continue;
 
             sender.UdpEndPoint = result.RemoteEndPoint;
-            sender.LastSeenUtc = DateTime.UtcNow;
+            sender.Touch();
 
             if (packet.IsKeepalive)
                 continue;
@@ -576,10 +581,10 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
             try { await Task.Delay(1000, ct).ConfigureAwait(false); }
             catch (OperationCanceledException) { break; }
 
-            var cutoff = DateTime.UtcNow.AddSeconds(-6);
+            long now = Environment.TickCount64;
             foreach (var kvp in _peers)
             {
-                if (!kvp.Value.IsHost && kvp.Value.LastSeenUtc < cutoff)
+                if (!kvp.Value.IsHost && now - kvp.Value.LastSeenMs > PeerWatchdogTimeoutMs)
                     await RemovePeerAsync(kvp.Key).ConfigureAwait(false);
             }
         }
@@ -678,6 +683,19 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
             await ControlFraming.WriteAsync(stream, ControlMessage.CreateJoinRejected(reason), timeout.Token).ConfigureAwait(false);
         }
         catch { /* Ignore */ }
+    }
+
+    internal static void ConfigureTcpKeepAlive(TcpClient tcp)
+    {
+        try
+        {
+            var s = tcp.Client;
+            s.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+            s.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, 10);
+            s.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, 2);
+            s.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, 5);
+        }
+        catch { /* Best effort on platforms/sockets that don't expose all TCP keepalive options */ }
     }
 
     private static void DisableUdpConnReset(Socket socket)

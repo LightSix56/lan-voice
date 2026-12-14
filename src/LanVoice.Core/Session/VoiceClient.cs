@@ -80,6 +80,8 @@ public sealed partial class VoiceClient : IAsyncDisposable
     }
 
     private const int VadPreRollFrames = 2;
+    private const long HostKeepaliveTimeoutMs = 18_000;
+    private static readonly TimeSpan ControlWriteTimeout = TimeSpan.FromSeconds(10);
 
     private readonly ConcurrentDictionary<ushort, RemotePeerAudioState> _remotePeers = new();
     private readonly VoiceActivityDetector _vad = new(thresholdPercent: 15, hangoverFrames: 20);
@@ -120,6 +122,7 @@ public sealed partial class VoiceClient : IAsyncDisposable
     private uint _txSequence;
     private uint _txTimestamp;
     private long _lastPongMs;
+    private long _lastServerActivityMs;
     private long _lastUdpSentMs;
     private volatile bool _isConnected;
     private volatile bool _intentionalDisconnect;
@@ -264,6 +267,7 @@ public sealed partial class VoiceClient : IAsyncDisposable
 
         var tcp = BindTcpClient(bindAddress);
         tcp.NoDelay = true;
+        RoomServer.ConfigureTcpKeepAlive(tcp);
         var udp = BindUdpClient(bindAddress);
         ConfigureVoiceUdpSocket(udp);
         if (OperatingSystem.IsWindows())
@@ -277,7 +281,7 @@ public sealed partial class VoiceClient : IAsyncDisposable
         try
         {
             using var connectTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            connectTimeout.CancelAfter(TimeSpan.FromSeconds(5));
+            connectTimeout.CancelAfter(TimeSpan.FromSeconds(10));
 
             await tcp.ConnectAsync(hostAddress, port, connectTimeout.Token).ConfigureAwait(false);
             var rawStream = tcp.GetStream();
@@ -317,6 +321,7 @@ public sealed partial class VoiceClient : IAsyncDisposable
             _sessionToken = reply.SessionToken.Value;
             RoomId = reply.RoomId ?? "";
             _lastPongMs = _clock.ElapsedMilliseconds;
+            Volatile.Write(ref _lastServerActivityMs, _lastPongMs);
             _lastUdpSentMs = 0;
 
             if (reply.Peers != null)
@@ -730,6 +735,7 @@ public sealed partial class VoiceClient : IAsyncDisposable
                 if (msg == null)
                     break;
 
+                Volatile.Write(ref _lastServerActivityMs, _clock.ElapsedMilliseconds);
                 HandleControlMessage(msg);
             }
         }
@@ -768,7 +774,10 @@ public sealed partial class VoiceClient : IAsyncDisposable
                 decrypted = _voiceGcm != null && VoicePacketCodec.TryDecrypt(res.Buffer, _voiceGcm, isServerToClient: true, out packet);
             }
             if (decrypted && packet.SessionToken == _sessionToken)
+            {
+                Volatile.Write(ref _lastServerActivityMs, _clock.ElapsedMilliseconds);
                 OnVoicePacketReceived(packet);
+            }
         }
     }
 
@@ -780,10 +789,10 @@ public sealed partial class VoiceClient : IAsyncDisposable
             catch (OperationCanceledException) { break; }
 
             long now = _clock.ElapsedMilliseconds;
-            if (now - _lastPongMs > 6000)
+            if (now - Volatile.Read(ref _lastServerActivityMs) > HostKeepaliveTimeoutMs)
             {
                 if (!_intentionalDisconnect && !ct.IsCancellationRequested)
-                    _ = Task.Run(() => DisconnectInternalAsync("Таймаут соединения с хостом (> 6 сек)."));
+                    _ = Task.Run(() => DisconnectInternalAsync("Таймаут соединения с хостом (> 18 сек)."));
                 break;
             }
 
@@ -820,7 +829,9 @@ public sealed partial class VoiceClient : IAsyncDisposable
 
         try
         {
-            await ControlFraming.WriteAsync(_tcpStream, message, ct).ConfigureAwait(false);
+            using var writeTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            writeTimeout.CancelAfter(ControlWriteTimeout);
+            await ControlFraming.WriteAsync(_tcpStream, message, writeTimeout.Token).ConfigureAwait(false);
         }
         catch (IOException) { }
         catch (ObjectDisposedException) { }

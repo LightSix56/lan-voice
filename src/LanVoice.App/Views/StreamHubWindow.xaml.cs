@@ -92,39 +92,109 @@ public partial class StreamHubWindow : Window
         _ = WatchAsync(peerId, generation, _watchCts.Token);
     }
 
+    private ParticipantViewItem? FindMatchingLiveStream(ushort peerId, string targetNick) =>
+        _vm.LiveStreams.FirstOrDefault(p => p.PeerId == peerId)
+        ?? _vm.LiveStreams.FirstOrDefault(p => string.Equals(p.Nickname, targetNick, StringComparison.OrdinalIgnoreCase));
+
     private async Task WatchAsync(ushort peerId, int generation, CancellationToken ct)
     {
-        try
+        string targetNick = _vm.Participants.FirstOrDefault(p => p.PeerId == peerId)?.Nickname ?? $"#{peerId}";
+        const int maxRetries = 5;
+        int retry = 0;
+
+        while (!ct.IsCancellationRequested && generation == Volatile.Read(ref _generation))
         {
-            await _vm.Client.WatchStreamAsync(
-                peerId,
-                jpeg => OnVideo(jpeg, generation),
-                _audio.Push,
-                (isKey, au) => OnH264(isKey, au, generation),
-                ct);
-            if (generation != Volatile.Read(ref _generation))
+            bool receivedFrame = false;
+            try
+            {
+                await _vm.Client.WatchStreamAsync(
+                    peerId,
+                    jpeg => { receivedFrame = true; OnVideo(jpeg, generation); },
+                    _audio.Push,
+                    (isKey, au) => { receivedFrame = true; OnH264(isKey, au, generation); },
+                    ct);
+            }
+            catch (OperationCanceledException)
+            {
                 return;
+            }
+            catch (Exception ex)
+            {
+                if (generation != Volatile.Read(ref _generation) || ct.IsCancellationRequested)
+                    return;
+
+                if (retry < maxRetries && _vm.IsInRoom)
+                {
+                    retry++;
+                    Overlay.Text = $"Переподключение к трансляции {targetNick}… ({retry}/{maxRetries})";
+                    Overlay.Visibility = Visibility.Visible;
+                    _audio.Clear();
+                    try { await Task.Delay(1000, ct); }
+                    catch (OperationCanceledException) { return; }
+
+                    if (generation != Volatile.Read(ref _generation) || ct.IsCancellationRequested)
+                        return;
+
+                    if (FindMatchingLiveStream(peerId, targetNick) is { } live)
+                    {
+                        peerId = live.PeerId;
+                        CurrentPeerId = peerId;
+                        continue;
+                    }
+                }
+
+                if (generation == Volatile.Read(ref _generation))
+                {
+                    Overlay.Text = $"Не удалось открыть трансляцию:\n{ex.Message}";
+                    Overlay.Visibility = Visibility.Visible;
+                }
+                return;
+            }
+
+            if (generation != Volatile.Read(ref _generation) || ct.IsCancellationRequested)
+                return;
+
+            if (receivedFrame)
+                retry = 0;
+
+            if (retry < maxRetries && _vm.IsInRoom && FindMatchingLiveStream(peerId, targetNick) is { } stillLive)
+            {
+                retry++;
+                peerId = stillLive.PeerId;
+                CurrentPeerId = peerId;
+                Overlay.Text = $"Переподключение к трансляции {targetNick}…";
+                Overlay.Visibility = Visibility.Visible;
+                _audio.Clear();
+                try { await Task.Delay(800, ct); }
+                catch (OperationCanceledException) { return; }
+                continue;
+            }
 
             Overlay.Text = "Трансляция завершена.";
             Overlay.Visibility = Visibility.Visible;
             Picture.Source = null;
             _audio.Clear();
 
-            // Like Discord: move on to another live stream if there is one.
-            await Task.Delay(1500);
-            if (generation == Volatile.Read(ref _generation) && _vm.LiveStreams.FirstOrDefault(p => p.PeerId != peerId) is { } next)
-                SwitchTo(next.PeerId);
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (Exception ex)
-        {
-            if (generation == Volatile.Read(ref _generation))
+            // Like Discord: move on to another live stream if there is one, or reconnect if the same peer resumes.
+            try { await Task.Delay(1500, ct); }
+            catch (OperationCanceledException) { return; }
+
+            if (generation != Volatile.Read(ref _generation) || ct.IsCancellationRequested)
+                return;
+
+            if (retry < maxRetries && _vm.IsInRoom && FindMatchingLiveStream(peerId, targetNick) is { } resumed)
             {
-                Overlay.Text = $"Не удалось открыть трансляцию:\n{ex.Message}";
+                retry++;
+                peerId = resumed.PeerId;
+                CurrentPeerId = peerId;
+                Overlay.Text = $"Переподключение к трансляции {targetNick}…";
                 Overlay.Visibility = Visibility.Visible;
+                continue;
             }
+
+            if (_vm.LiveStreams.FirstOrDefault(p => p.PeerId != peerId) is { } next)
+                SwitchTo(next.PeerId);
+            return;
         }
     }
 

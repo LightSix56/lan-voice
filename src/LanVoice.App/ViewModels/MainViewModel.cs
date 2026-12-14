@@ -187,6 +187,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private SharePreset _selectedPreset;
     private ScreenShareController? _shareController;
     private StreamAudioCapture? _shareAudio;
+    private (CaptureTarget Target, SharePreset Preset, bool ShareAudio)? _activeShareIntent;
+    private CancellationTokenSource? _shareRecoveryCts;
     private bool _isShareBusy;
 
     private PushToTalkHook? _pttHook;
@@ -716,8 +718,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
     }
 
-    public bool IsSharing => _shareController != null;
-    public bool IsNotSharing => _shareController == null;
+    public bool IsSharing => _shareController != null || _shareRecoveryCts != null;
+    public bool IsNotSharing => !IsSharing;
     public string ShareButtonText => IsSharing ? "⏹ Остановить трансляцию" : "📺 Начать трансляцию";
 
     public bool IsShareBusy
@@ -745,9 +747,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         if (IsShareBusy)
             return;
 
-        if (_shareController != null)
+        if (_shareController != null || _shareRecoveryCts != null)
         {
-            await StopShareAsync();
+            await StopShareAsync(clearIntent: true);
             StatusMessage = "Трансляция остановлена.";
             return;
         }
@@ -767,24 +769,30 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             return;
         }
 
+        await StartShareInternalAsync(target, SelectedPreset, ShareAudio);
+    }
+
+    private async Task<bool> StartShareInternalAsync(CaptureTarget target, SharePreset preset, bool shareAudio)
+    {
         IsShareBusy = true;
         try
         {
             var session = await _voiceClient.StartScreenShareAsync(CancellationToken.None);
-            var controller = new ScreenShareController(session, target, SelectedPreset,
+            var controller = new ScreenShareController(session, target, preset,
                 err => _dispatcher.BeginInvoke(async () =>
                 {
                     StatusMessage = err;
                     if (_shareController?.Session == session)
-                        await StopShareAsync();
+                        await StopShareAsync(clearIntent: true);
                 }));
 
+            _activeShareIntent = (target, preset, shareAudio);
             _shareController = controller;
             controller.Start();
             NotifyShareChanged();
             StatusMessage = $"Идёт трансляция: {target.DisplayName}";
 
-            if (ShareAudio)
+            if (shareAudio)
             {
                 try
                 {
@@ -803,14 +811,23 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             {
                 if (_shareController?.Session == session)
                 {
-                    await StopShareAsync();
-                    StatusMessage = "Трансляция прервана (потеряна связь с хостом).";
+                    await StopShareAsync(clearIntent: false);
+                    if (IsInRoom && _voiceClient.IsConnected && _activeShareIntent is { } intent && Volatile.Read(ref _disposed) == 0)
+                    {
+                        _ = RecoverShareAsync(intent);
+                    }
+                    else
+                    {
+                        StatusMessage = "Трансляция прервана (потеряна связь с хостом).";
+                    }
                 }
             }), TaskScheduler.Default);
+            return true;
         }
         catch (Exception ex)
         {
             StatusMessage = $"Не удалось начать трансляцию: {ex.Message}";
+            return false;
         }
         finally
         {
@@ -818,8 +835,60 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
     }
 
-    private async Task StopShareAsync()
+    private async Task RecoverShareAsync((CaptureTarget Target, SharePreset Preset, bool ShareAudio) intent)
     {
+        _shareRecoveryCts?.Cancel();
+        var cts = new CancellationTokenSource();
+        _shareRecoveryCts = cts;
+        NotifyShareChanged();
+
+        try
+        {
+            int[] delaysMs = [1000, 2000, 3000];
+            for (int i = 0; i < delaysMs.Length; i++)
+            {
+                StatusMessage = $"Переподключение трансляции… (попытка {i + 1} из {delaysMs.Length})";
+                await Task.Delay(delaysMs[i], cts.Token);
+                if (cts.IsCancellationRequested || !IsInRoom || !_voiceClient.IsConnected || _shareController != null || _activeShareIntent == null)
+                    return;
+
+                if (intent.Target.IsWindow && !CaptureCatalog.IsWindow(intent.Target.Window))
+                {
+                    _activeShareIntent = null;
+                    StatusMessage = "Трансляция остановлена: окно закрыто.";
+                    return;
+                }
+
+                if (await StartShareInternalAsync(intent.Target, intent.Preset, intent.ShareAudio))
+                    return;
+            }
+
+            _activeShareIntent = null;
+            StatusMessage = "Трансляция прервана (потеряна связь с хостом).";
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            if (ReferenceEquals(_shareRecoveryCts, cts))
+            {
+                _shareRecoveryCts = null;
+                cts.Dispose();
+                NotifyShareChanged();
+            }
+        }
+    }
+
+    private async Task StopShareAsync(bool clearIntent = true)
+    {
+        if (clearIntent)
+        {
+            _activeShareIntent = null;
+            _shareRecoveryCts?.Cancel();
+            _shareRecoveryCts = null;
+        }
+
         var controller = _shareController;
         var audio = _shareAudio;
         if (controller == null && audio == null)
@@ -961,6 +1030,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     {
         _reconnectCts?.Cancel();
         _reconnectCts = null;
+        _activeShareIntent = null;
         if (IsReconnecting)
         {
             IsReconnecting = false;
@@ -1005,6 +1075,21 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                         ? "Связь восстановлена. Хост перезапустил комнату: старые файлы из чата больше недоступны."
                         : "Связь восстановлена.";
                     PlaySound(SoundEffect.RoomJoined);
+                    if (!restarted && _activeShareIntent is { } resumeIntent)
+                    {
+                        if (!resumeIntent.Target.IsWindow || CaptureCatalog.IsWindow(resumeIntent.Target.Window))
+                            _ = _dispatcher.BeginInvoke(async () =>
+                            {
+                                if (IsInRoom && _voiceClient.IsConnected && _shareController == null && _activeShareIntent != null)
+                                    await StartShareInternalAsync(resumeIntent.Target, resumeIntent.Preset, resumeIntent.ShareAudio);
+                            });
+                        else
+                            _activeShareIntent = null;
+                    }
+                    else
+                    {
+                        _activeShareIntent = null;
+                    }
                     return;
                 }
                 catch (Exception) when (!cts.IsCancellationRequested)
@@ -1017,6 +1102,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 }
             }
 
+            _activeShareIntent = null;
             StatusMessage = "Не удалось переподключиться к хосту. Попробуйте войти заново.";
         }
         catch (OperationCanceledException)
@@ -1308,7 +1394,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         bool wasClient = _roomServer == null && _lastJoin != null;
         try
         {
-            await CleanupRoomAsync();
+            await CleanupRoomAsync(clearShareIntent: !wasClient);
             StatusMessage = reason;
             PlaySound(SoundEffect.RoomLeft);
         }
@@ -1322,10 +1408,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             await ReconnectLoopAsync(target, reason);
     }
 
-    private async Task CleanupRoomAsync()
+    private async Task CleanupRoomAsync(bool clearShareIntent = true)
     {
         StopBeacon();
-        await StopShareAsync();
+        await StopShareAsync(clearIntent: clearShareIntent);
         if (_dispatcher.CheckAccess())
             CloseAllViewers();
         await _voiceClient.DisconnectAsync();

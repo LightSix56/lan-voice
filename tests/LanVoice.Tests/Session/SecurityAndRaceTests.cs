@@ -377,4 +377,44 @@ public class SecurityAndRaceTests
 
         Assert.Single(host.GetParticipants());
     }
+
+    [Fact]
+    public async Task StreamPublish_UpdatesPeerLastSeen_SoActiveStreamerIsNotKicked()
+    {
+        await using var server = new RoomServer(IPAddress.Loopback, port: 0);
+        await server.StartAsync();
+        await using var host = new VoiceClient();
+        await host.ConnectLocalAsync(server, "Host");
+
+        await using var streamer = new VoiceClient();
+        await streamer.ConnectRemoteAsync(IPAddress.Loopback, IPAddress.Loopback, server.BoundPort, "Streamer");
+
+        // Inspect server's internal ConnectedPeer.LastSeenMs via reflection to verify Touch() on stream frame.
+        var peersField = typeof(RoomServer).GetField("_peers", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var peersDict = peersField.GetValue(server)!;
+        var tryGet = peersDict.GetType().GetMethod("TryGetValue")!;
+        object?[] args = [streamer.LocalPeerId, null];
+        Assert.True((bool)tryGet.Invoke(peersDict, args)!);
+        var connectedPeer = args[1]!;
+        var lastSeenField = connectedPeer.GetType().GetField("_lastSeenMs", BindingFlags.NonPublic | BindingFlags.Instance)!;
+
+        // Backdate _lastSeenMs by 12s, then send a stream frame and verify _lastSeenMs is refreshed.
+        long staleMs = Environment.TickCount64 - 12_000;
+        lastSeenField.SetValue(connectedPeer, staleMs);
+
+        await using var share = await streamer.StartScreenShareAsync(CancellationToken.None);
+        Assert.True(share.TrySendH264(true, [0x00, 0x00, 0x00, 0x01, 0x65, 0x88]));
+
+        var deadline = DateTime.UtcNow.AddSeconds(2);
+        long refreshed = staleMs;
+        while (DateTime.UtcNow < deadline)
+        {
+            refreshed = (long)lastSeenField.GetValue(connectedPeer)!;
+            if (refreshed > staleMs + 5_000)
+                break;
+            await Task.Delay(25);
+        }
+
+        Assert.True(refreshed > staleMs + 5_000, "Stream publish frame did not refresh peer LastSeenMs.");
+    }
 }

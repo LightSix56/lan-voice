@@ -261,6 +261,7 @@ public sealed partial class VoiceClient
 
         var tcp = BindTcpClient(_dataBindAddress);
         tcp.NoDelay = true;
+        RoomServer.ConfigureTcpKeepAlive(tcp);
         EncryptedRecordStream? secureStream = null;
         try
         {
@@ -378,7 +379,7 @@ public sealed partial class VoiceClient
                 await foreach (var frame in _queue.ReadAllAsync(_cts.Token).ConfigureAwait(false))
                 {
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
-                    timeout.CancelAfter(TimeSpan.FromSeconds(10));
+                    timeout.CancelAfter(TimeSpan.FromSeconds(20));
                     await BinaryFraming.WriteFrameAsync(_stream, frame, timeout.Token).ConfigureAwait(false);
                 }
             }
