@@ -16,7 +16,7 @@ public sealed class AppSettings
     public int SharePresetIndex { get; set; }
     public bool ShareAudio { get; set; } = true;
     public double StreamVolumePercent { get; set; } = 100;
-    public bool NoiseSuppression { get; set; }
+    public bool NoiseSuppression { get; set; } = true;
     public bool AutoGainEnabled { get; set; } = true;
     public int AutoGainTargetPercent { get; set; } = 100;
     public bool SoundsEnabled { get; set; } = true;
@@ -24,6 +24,8 @@ public sealed class AppSettings
     public int PushToTalkKey { get; set; } = 0x56; // V
     /// <summary>Per-participant volume in percent, keyed by lower-case nickname (like Discord's per-user volume).</summary>
     public Dictionary<string, double> PeerVolumes { get; set; } = new();
+    /// <summary>User's custom avatar encoded as compact 128x128 JPEG Base64.</summary>
+    public string? AvatarBase64 { get; set; }
 }
 
 public static class AppSettingsStore

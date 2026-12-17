@@ -103,8 +103,9 @@ public sealed class ChatMessageItem : ObservableObject
     private double _progress;
     private string _transferText = "";
     private bool _isHighlighted;
+    private ImageSource? _avatarImage;
 
-    public ChatMessageItem(ChatViewModel owner, ChatMessageInfo info, bool isOwn, bool showHeader, bool isMention, string? replyAuthor, string? replyText, int epoch = 0)
+    public ChatMessageItem(ChatViewModel owner, ChatMessageInfo info, bool isOwn, bool showHeader, bool isMention, string? replyAuthor, string? replyText, int epoch = 0, ImageSource? avatarImage = null)
     {
         _owner = owner;
         Epoch = epoch;
@@ -114,6 +115,7 @@ public sealed class ChatMessageItem : ObservableObject
         IsMention = isMention;
         ReplyAuthor = replyAuthor;
         ReplyText = replyText;
+        _avatarImage = avatarImage;
         TimeText = DateTimeOffset.FromUnixTimeMilliseconds(info.TimestampUnixMs).ToLocalTime().ToString("HH:mm");
         NickBrush = Palette.ForPeer(info.FromPeerId);
         Initials = Palette.Initials(info.Nickname);
@@ -143,6 +145,16 @@ public sealed class ChatMessageItem : ObservableObject
     public bool IsMention { get; }
     public string Nickname => _info.Nickname;
     public string Initials { get; }
+    public ImageSource? AvatarImage
+    {
+        get => _avatarImage;
+        set
+        {
+            if (Set(ref _avatarImage, value))
+                OnPropertyChanged(nameof(HasAvatarImage));
+        }
+    }
+    public bool HasAvatarImage => _avatarImage != null;
     public string Text => _info.Text;
     public bool HasText => !string.IsNullOrEmpty(_info.Text);
     public bool IsEdited => _info.IsEdited;
@@ -349,6 +361,7 @@ public sealed class ChatViewModel : ObservableObject
     private ChatMessageItem? _editTarget;
     private IReadOnlyList<string> _mentionNames = [];
     private readonly HashSet<long> _seenIds = [];
+    private readonly Dictionary<ushort, ImageSource?> _peerAvatars = new();
     private string? _roomId;
     private int _epoch;
 
@@ -485,6 +498,22 @@ public sealed class ChatViewModel : ObservableObject
 
     // ---------------- Incoming ----------------
 
+    public void SyncPeerAvatars(IReadOnlyList<ParticipantSnapshot> snapshots)
+    {
+        foreach (var snap in snapshots)
+        {
+            var img = AvatarHelper.Decode(snap.AvatarBase64);
+            if (_peerAvatars.TryGetValue(snap.PeerId, out var prev) && ReferenceEquals(prev, img))
+                continue;
+            _peerAvatars[snap.PeerId] = img;
+            foreach (var msg in Messages)
+            {
+                if (msg.Epoch == _epoch && msg.FromPeerId == snap.PeerId)
+                    msg.AvatarImage = img;
+            }
+        }
+    }
+
     /// <summary>Must be called on the UI thread.</summary>
     public void OnMessage(ChatMessageInfo info)
     {
@@ -507,7 +536,8 @@ public sealed class ChatViewModel : ObservableObject
             replyText = original != null ? Preview(original.Info) : "сообщение недоступно";
         }
 
-        var item = new ChatMessageItem(this, info, isOwn, showHeader, isMention, replyAuthor, replyText, _epoch);
+        _peerAvatars.TryGetValue(info.FromPeerId, out var avatar);
+        var item = new ChatMessageItem(this, info, isOwn, showHeader, isMention, replyAuthor, replyText, _epoch, avatar);
         Messages.Add(item);
         while (Messages.Count > MaxMessagesInView)
             Messages.RemoveAt(0);
@@ -832,6 +862,23 @@ public sealed class ChatViewModel : ObservableObject
 
     public void SendErrorStatus(string message) => _setStatus(message);
 
+    public async Task SendImageBytesAsync(byte[] imageBytes, string extension = ".png")
+    {
+        if (!CanChat)
+        {
+            _setStatus("Сначала войдите в комнату.");
+            return;
+        }
+        if (imageBytes.Length == 0)
+            return;
+
+        Directory.CreateDirectory(_outgoingDir);
+        string ext = string.IsNullOrWhiteSpace(extension) ? ".png" : extension;
+        string path = Path.Combine(_outgoingDir, $"Изображение_{DateTime.Now:yyyy-MM-dd_HH-mm-ss}_{Guid.NewGuid().ToString("N")[..6]}{ext}");
+        await File.WriteAllBytesAsync(path, imageBytes);
+        await SendFilesAsync([path], deleteAfterUpload: true);
+    }
+
     public async Task SendImageAsync(BitmapSource image)
     {
         if (!CanChat)
@@ -843,14 +890,15 @@ public sealed class ChatViewModel : ObservableObject
         Directory.CreateDirectory(_outgoingDir);
         string path = Path.Combine(_outgoingDir, $"Изображение_{DateTime.Now:yyyy-MM-dd_HH-mm-ss}_{Guid.NewGuid().ToString("N")[..6]}.png");
 
-        // Clipboard.GetImage() returns an unfrozen UI-thread InteropBitmap; encode to memory on UI thread
-        // (or freeze a copy) so writing to disk never crashes with cross-thread InvalidOperationException.
+        // Clipboard.GetImage() returns an unfrozen UI-thread InteropBitmap and frequently sets all alpha
+        // bytes to 0 for 32-bit CF_DIB bitmaps (browsers/screenshots). Fix zero-alpha before encoding.
         byte[] pngBytes;
         try
         {
+            BitmapSource normalized = FixZeroAlphaClipboardBitmap(image);
             using var ms = new MemoryStream();
             var encoder = new PngBitmapEncoder();
-            encoder.Frames.Add(BitmapFrame.Create(image));
+            encoder.Frames.Add(BitmapFrame.Create(normalized));
             encoder.Save(ms);
             pngBytes = ms.ToArray();
         }
@@ -862,6 +910,43 @@ public sealed class ChatViewModel : ObservableObject
 
         await File.WriteAllBytesAsync(path, pngBytes);
         await SendFilesAsync([path], deleteAfterUpload: true);
+    }
+
+    internal static BitmapSource FixZeroAlphaClipboardBitmap(BitmapSource source)
+    {
+        int w = source.PixelWidth;
+        int h = source.PixelHeight;
+        if (w <= 0 || h <= 0)
+            return source;
+
+        if (source.Format != PixelFormats.Bgra32 && source.Format != PixelFormats.Pbgra32)
+            return source;
+
+        int stride = w * 4;
+        byte[] pixels = new byte[stride * h];
+        source.CopyPixels(pixels, stride, 0);
+
+        bool anyNonZeroAlpha = false;
+        for (int i = 3; i < pixels.Length; i += 4)
+        {
+            if (pixels[i] != 0)
+            {
+                anyNonZeroAlpha = true;
+                break;
+            }
+        }
+
+        if (anyNonZeroAlpha)
+            return source;
+
+        // Every alpha byte was 0 (classic WPF CF_DIB bug): treat pixels as opaque Bgr32.
+        for (int i = 3; i < pixels.Length; i += 4)
+            pixels[i] = 255;
+
+        var fixedBmp = BitmapSource.Create(w, h, source.DpiX > 0 ? source.DpiX : 96, source.DpiY > 0 ? source.DpiY : 96,
+            PixelFormats.Bgr32, null, pixels, stride);
+        fixedBmp.Freeze();
+        return fixedBmp;
     }
 
     private async Task UploadOneAsync(string path, string? caption, long? replyTo, bool deleteAfterUpload, CancellationToken ct)

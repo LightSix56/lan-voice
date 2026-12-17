@@ -1,6 +1,5 @@
 using LanVoice.Core.Audio;
 using NAudio.CoreAudioApi;
-using NAudio.Effects;
 using NAudio.Wave;
 using NAudio.Wave.SampleProviders;
 
@@ -19,7 +18,7 @@ public sealed class WasapiAudioEngine : IDisposable
         private readonly ISampleProvider _resampledMono48k;
         private readonly Action<float[]> _onFrameReady;
         private readonly Func<bool> _noiseSuppressionEnabled;
-        private readonly NoiseSuppressionEffect _noiseSuppression = new();
+        private readonly NeuralNoiseSuppressor _noiseSuppression = new();
         private bool _noiseSuppressionWasOn;
         private readonly float[] _readScratch = new float[AudioConstants.FrameSamples];
         private readonly float[] _accumFrame = new float[AudioConstants.FrameSamples];
@@ -30,7 +29,6 @@ public sealed class WasapiAudioEngine : IDisposable
             _device = device;
             _onFrameReady = onFrameReady;
             _noiseSuppressionEnabled = noiseSuppressionEnabled;
-            ((IAudioEffect)_noiseSuppression).Configure(WaveFormat.CreateIeeeFloatWaveFormat(AudioConstants.SampleRate, 1));
             WasapiCapture? capture = null;
 
             try
@@ -117,6 +115,7 @@ public sealed class WasapiAudioEngine : IDisposable
         {
             try { _capture.StopRecording(); } catch { }
             _capture.Dispose();
+            _noiseSuppression.Dispose();
             _device.Dispose();
         }
     }

@@ -25,10 +25,12 @@ public sealed class ParticipantViewItem : INotifyPropertyChanged
     private readonly Action<ushort, float> _onVolumeChanged;
     private float _volumePercent;
     private float _volumeBeforeMute = 100f;
+    private ImageSource? _avatarImage;
     private bool _isSpeaking;
     private bool _isMuted;
     private bool _isStreaming;
     private int _streamViewers;
+    private string? _avatarBase64;
 
     public ParticipantViewItem(ParticipantSnapshot snapshot, bool isLocal, Action<ushort, float> onVolumeChanged)
     {
@@ -40,6 +42,8 @@ public sealed class ParticipantViewItem : INotifyPropertyChanged
         _isSpeaking = snapshot.IsSpeaking;
         _isStreaming = snapshot.IsStreaming;
         _streamViewers = snapshot.StreamViewers;
+        _avatarBase64 = snapshot.AvatarBase64;
+        _avatarImage = Controls.AvatarHelper.Decode(snapshot.AvatarBase64);
         _volumePercent = snapshot.Volume * 100f;
         _onVolumeChanged = onVolumeChanged;
         Initials = Palette.Initials(Nickname);
@@ -52,6 +56,24 @@ public sealed class ParticipantViewItem : INotifyPropertyChanged
     public bool IsLocal { get; }
     public string Initials { get; }
     public Brush AvatarBrush { get; }
+    public ImageSource? AvatarImage => _avatarImage;
+    public bool HasAvatarImage => _avatarImage != null;
+
+    public string? AvatarBase64
+    {
+        get => _avatarBase64;
+        set
+        {
+            if (_avatarBase64 != value)
+            {
+                _avatarBase64 = value;
+                _avatarImage = Controls.AvatarHelper.Decode(value);
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(AvatarImage));
+                OnPropertyChanged(nameof(HasAvatarImage));
+            }
+        }
+    }
     public bool CanAdjustVolume => !IsLocal;
     public string RoleLabel => IsLocal ? "(Вы)" : IsHost ? "👑" : "";
 
@@ -205,6 +227,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         _dispatcher = dispatcher;
         _settings = AppSettingsStore.Load();
         Stickers = new StickerLibrary();
+        Gifs = new GifSearchService(dispatcher);
         Chat = new ChatViewModel(_voiceClient, dispatcher, msg => StatusMessage = msg, Stickers,
             sfx => PlaySound(sfx), () => IsWindowActive(), () => FlashWindow());
         _selectedPreset = ScreenCatalog.Presets[Math.Clamp(_settings.SharePresetIndex, 0, ScreenCatalog.Presets.Count - 1)];
@@ -223,6 +246,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         _voiceClient.VadThresholdPercent = _vadThresholdPercent;
         _voiceClient.AutoGainEnabled = _settings.AutoGainEnabled;
         _voiceClient.AutoGainTargetPercent = Math.Clamp(_settings.AutoGainTargetPercent, 50, 250);
+        if (!string.IsNullOrWhiteSpace(_settings.AvatarBase64))
+            _ = _voiceClient.SetLocalAvatarAsync(_settings.AvatarBase64);
         Chat.LocalNickname = _nickname;
 
         // Settings are written once typing/dragging pauses, not on every keystroke or slider tick.
@@ -290,6 +315,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public IReadOnlyList<SharePreset> SharePresets => ScreenCatalog.Presets;
     public ChatViewModel Chat { get; }
     public StickerLibrary Stickers { get; }
+    public GifSearchService Gifs { get; }
     public VoiceClient Client => _voiceClient;
     public IReadOnlyList<StreamHubWindow> StreamWindows => _hubs;
     public string? OutputDeviceId => _selectedOutputDevice?.Id;
@@ -340,7 +366,40 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             Chat.LocalNickname = RoomServer.NormalizeNickname(value, "Гость");
             SaveSettings();
             OnPropertyChanged();
+            OnPropertyChanged(nameof(LocalInitials));
         }
+    }
+
+    public string LocalInitials => Palette.Initials(_nickname);
+    public ImageSource? LocalAvatarImage => Controls.AvatarHelper.Decode(_settings.AvatarBase64);
+    public bool HasLocalAvatar => LocalAvatarImage != null;
+
+    public async Task SetLocalAvatarFromFileAsync(string filePath)
+    {
+        try
+        {
+            string b64 = Controls.AvatarHelper.EncodeAvatarFromFile(filePath);
+            _settings.AvatarBase64 = b64;
+            SaveSettings();
+            OnPropertyChanged(nameof(LocalAvatarImage));
+            OnPropertyChanged(nameof(HasLocalAvatar));
+            await _voiceClient.SetLocalAvatarAsync(b64);
+            StatusMessage = "Аватар обновлён.";
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"Не удалось установить аватар: {ex.Message}";
+        }
+    }
+
+    public async Task ClearLocalAvatarAsync()
+    {
+        _settings.AvatarBase64 = null;
+        SaveSettings();
+        OnPropertyChanged(nameof(LocalAvatarImage));
+        OnPropertyChanged(nameof(HasLocalAvatar));
+        await _voiceClient.SetLocalAvatarAsync(null);
+        StatusMessage = "Аватар сброшен.";
     }
 
     public string HostAddressInput
@@ -1038,13 +1097,21 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
     }
 
-    private async Task ReconnectLoopAsync((IPAddress Bind, IPAddress Host, int Port, string? Password) target, string reason)
+    private async Task ReconnectLoopAsync(
+        (IPAddress Bind, IPAddress Host, int Port, string? Password) target,
+        string reason,
+        IReadOnlyList<(ushort PeerId, string? EndpointIp)>? migrationCandidates = null,
+        ushort localPeerIdBeforeDrop = 0)
     {
         _reconnectCts?.Cancel();
         var cts = new CancellationTokenSource();
         _reconnectCts = cts;
         IsReconnecting = true;
         const int attempts = 20;
+        bool canMigrate = migrationCandidates is { Count: >= 2 } && localPeerIdBeforeDrop >= 2;
+        int myRank = canMigrate
+            ? migrationCandidates!.Select((c, idx) => (c.PeerId, idx)).FirstOrDefault(x => x.PeerId == localPeerIdBeforeDrop, (PeerId: (ushort)0, idx: -1)).idx
+            : -1;
 
         try
         {
@@ -1061,36 +1128,45 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 {
                     if (IsInRoom || cts.IsCancellationRequested)
                         return;
-                    PrepareParticipantTracking();
-                    Chat.IsHost = false;
-                    await _voiceClient.ConnectRemoteAsync(target.Bind, target.Host, target.Port, Nickname, target.Password);
-                    bool restarted = Chat.EnterRoom(_voiceClient.RoomId);
-                    _connectedTargetDisplay = $"{target.Host}:{target.Port}";
-                    RoomBadgeText = $"Подключено к {_connectedTargetDisplay} (пинг: 0 мс)";
-                    SecurityBadgeText = string.IsNullOrEmpty(target.Password)
-                        ? "🔒 AES-256-GCM · Шифрование активно"
-                        : "🔒 AES-256-GCM · Защищено паролем";
-                    IsInRoom = true;
-                    StatusMessage = restarted
-                        ? "Связь восстановлена. Хост перезапустил комнату: старые файлы из чата больше недоступны."
-                        : "Связь восстановлена.";
-                    PlaySound(SoundEffect.RoomJoined);
-                    if (!restarted && _activeShareIntent is { } resumeIntent)
+
+                    // 1. Try reconnecting to the original host first.
+                    if (await TryReconnectToEndpointAsync(target.Bind, target.Host, target.Port, target.Password, cts.Token))
+                        return;
+
+                    // 2. Starting from attempt 3, if >= 2 friends were in the call, run automatic host migration!
+                    if (canMigrate && attempt >= 3)
                     {
-                        if (!resumeIntent.Target.IsWindow || CaptureCatalog.IsWindow(resumeIntent.Target.Window))
-                            _ = _dispatcher.BeginInvoke(async () =>
-                            {
-                                if (IsInRoom && _voiceClient.IsConnected && _shareController == null && _activeShareIntent != null)
-                                    await StartShareInternalAsync(resumeIntent.Target, resumeIntent.Preset, resumeIntent.ShareAudio);
-                            });
+                        // Check if another peer already took over and is broadcasting on the same port.
+                        var discovered = DiscoveredRooms.FirstOrDefault(r =>
+                            r.IsCompatible && r.Port == target.Port && !r.Address.Equals(target.Bind));
+                        if (discovered != null && await TryReconnectToEndpointAsync(target.Bind, discovered.Address, discovered.Port, target.Password, cts.Token))
+                        {
+                            _lastJoin = (target.Bind, discovered.Address, discovered.Port, target.Password);
+                            StatusMessage = $"Комната перенесена к новому хосту ({discovered.HostNickname}).";
+                            return;
+                        }
+
+                        // Deterministic election: rank 0 becomes host on attempt 3, rank 1 on attempt 5, etc.
+                        int activeRank = Math.Min((attempt - 3) / 2, migrationCandidates!.Count - 1);
+                        if (myRank >= 0 && myRank <= activeRank)
+                        {
+                            if (await TryPromoteSelfToHostAsync(target.Bind, target.Port, target.Password))
+                                return;
+                        }
                         else
-                            _activeShareIntent = null;
+                        {
+                            var elected = migrationCandidates[activeRank];
+                            if (!string.IsNullOrWhiteSpace(elected.EndpointIp) &&
+                                IPAddress.TryParse(elected.EndpointIp, out var electedIp) &&
+                                !electedIp.Equals(target.Host) &&
+                                await TryReconnectToEndpointAsync(target.Bind, electedIp, target.Port, target.Password, cts.Token))
+                            {
+                                _lastJoin = (target.Bind, electedIp, target.Port, target.Password);
+                                StatusMessage = "Хост отключился — подключено к новому хосту комнаты.";
+                                return;
+                            }
+                        }
                     }
-                    else
-                    {
-                        _activeShareIntent = null;
-                    }
-                    return;
                 }
                 catch (Exception) when (!cts.IsCancellationRequested)
                 {
@@ -1103,7 +1179,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             }
 
             _activeShareIntent = null;
-            StatusMessage = "Не удалось переподключиться к хосту. Попробуйте войти заново.";
+            StatusMessage = "Не удалось переподключиться к хосту. Попробуйте войти заново или нажмите «Быстрый вход (авто-хост)».";
         }
         catch (OperationCanceledException)
         {
@@ -1116,6 +1192,118 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 IsReconnecting = false;
             }
         }
+    }
+
+    private async Task<bool> TryReconnectToEndpointAsync(IPAddress bind, IPAddress host, int port, string? password, CancellationToken ct)
+    {
+        try
+        {
+            PrepareParticipantTracking();
+            Chat.IsHost = false;
+            await _voiceClient.ConnectRemoteAsync(bind, host, port, Nickname, password, ct);
+            bool restarted = Chat.EnterRoom(_voiceClient.RoomId);
+            _connectedTargetDisplay = $"{host}:{port}";
+            RoomBadgeText = $"Подключено к {_connectedTargetDisplay} (пинг: 0 мс)";
+            SecurityBadgeText = string.IsNullOrEmpty(password)
+                ? "🔒 AES-256-GCM · Шифрование активно"
+                : "🔒 AES-256-GCM · Защищено паролем";
+            IsInRoom = true;
+            StatusMessage = restarted
+                ? "Связь восстановлена. Хост перезапустил комнату: старые файлы из чата больше недоступны."
+                : "Связь восстановлена.";
+            PlaySound(SoundEffect.RoomJoined);
+            if (!restarted && _activeShareIntent is { } resumeIntent)
+            {
+                if (!resumeIntent.Target.IsWindow || CaptureCatalog.IsWindow(resumeIntent.Target.Window))
+                    _ = _dispatcher.BeginInvoke(async () =>
+                    {
+                        if (IsInRoom && _voiceClient.IsConnected && _shareController == null && _activeShareIntent != null)
+                            await StartShareInternalAsync(resumeIntent.Target, resumeIntent.Preset, resumeIntent.ShareAudio);
+                    });
+                else
+                    _activeShareIntent = null;
+            }
+            else
+            {
+                _activeShareIntent = null;
+            }
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private async Task<bool> TryPromoteSelfToHostAsync(IPAddress bind, int port, string? password)
+    {
+        try
+        {
+            string roomPassword = password ?? string.Empty;
+            PrepareParticipantTracking();
+            _roomServer = new RoomServer(bind, port, password: roomPassword);
+            await _roomServer.StartAsync();
+            Chat.IsHost = true;
+            await _voiceClient.ConnectLocalAsync(_roomServer, Nickname);
+            Chat.EnterRoom(_voiceClient.RoomId);
+
+            string addr = $"{bind}:{_roomServer.BoundPort}";
+            _connectedTargetDisplay = "";
+            CopyAddressText = addr;
+            ActiveRoomPassword = roomPassword;
+            ShowActivePassword = false;
+            SecurityBadgeText = string.IsNullOrEmpty(roomPassword)
+                ? "🔒 AES-256-GCM · Без пароля (задайте пароль для открытого порта!)"
+                : "🔒 AES-256-GCM · Защищено паролем";
+            CopyAddressButtonText = SelectedInterface?.IsRadmin == true ? "📋 Копировать Radmin IP" : "📋 Копировать адрес";
+            RoomBadgeText = $"Комната активна (авто-хост) · {addr}";
+            RoomAddressHint = "";
+            IsInRoom = true;
+            _lastJoin = null;
+            StatusMessage = "Хост отключился — вы автоматически стали новым хостом комнаты.";
+            PlaySound(SoundEffect.RoomJoined);
+            StartBeacon();
+            RefreshDiscoveredRooms();
+            return true;
+        }
+        catch
+        {
+            await CleanupRoomAsync(clearShareIntent: false);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Serverless / host-offline quick connect: joins any active room found on Radmin/LAN,
+    /// or automatically creates a room on this PC if nobody is hosting yet.
+    /// </summary>
+    public async Task QuickConnectAsync()
+    {
+        if (IsInRoom || IsBusy)
+            return;
+
+        StatusMessage = "Поиск активной комнаты в сети…";
+        RefreshDiscoveredRooms();
+        if (DiscoveredRooms.All(r => !r.IsCompatible))
+        {
+            await Task.Delay(1200);
+            RefreshDiscoveredRooms();
+        }
+
+        var found = DiscoveredRooms.FirstOrDefault(r => r.IsCompatible);
+        if (found != null)
+        {
+            await JoinDiscoveredRoomAsync(found);
+            return;
+        }
+
+        // No active room on the network (usual host is offline): host automatically!
+        IsHostTab = true;
+        if (!string.IsNullOrWhiteSpace(JoinPasswordInput))
+            HostPasswordInput = JoinPasswordInput.Trim();
+        await CreateRoomAsync();
+        if (IsInRoom)
+            StatusMessage = "Активных комнат не найдено — вы стали хостом. Друзья увидят вашу комнату в сети.";
     }
 
     // ---------------- Devices / interfaces ----------------
@@ -1388,10 +1576,15 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             _audioEngine.Sfx.Play(effect);
     }
 
+    private List<(ushort PeerId, string? EndpointIp)> _lastMigrationCandidates = [];
+    private ushort _lastLocalPeerId;
+
     private async Task HandleUnexpectedDisconnectAsync(string reason)
     {
         if (!await TryEnterRoomLockAsync()) return;
         bool wasClient = _roomServer == null && _lastJoin != null;
+        var migrationCandidates = _lastMigrationCandidates.ToList();
+        ushort localPeerIdBeforeDrop = _lastLocalPeerId;
         try
         {
             await CleanupRoomAsync(clearShareIntent: !wasClient);
@@ -1403,9 +1596,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             ReleaseRoomLockSafely();
         }
 
-        // Like Discord: a dropped connection is retried automatically (Radmin VPN hiccups, host Wi-Fi blips).
+        // Like Discord: a dropped connection is retried automatically (Radmin VPN hiccups, host Wi-Fi blips),
+        // and if the host left while >= 2 friends remain, the lowest-ID peer automatically takes over as host.
         if (wasClient && _lastJoin is { } target && Volatile.Read(ref _disposed) == 0)
-            await ReconnectLoopAsync(target, reason);
+            await ReconnectLoopAsync(target, reason, migrationCandidates, localPeerIdBeforeDrop);
     }
 
     private async Task CleanupRoomAsync(bool clearShareIntent = true)
@@ -1447,6 +1641,15 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private void RefreshParticipants()
     {
         var snapshots = _voiceClient.GetParticipants();
+        if (_voiceClient.IsConnected && snapshots.Count > 0)
+        {
+            _lastLocalPeerId = _voiceClient.LocalPeerId;
+            _lastMigrationCandidates = snapshots
+                .Where(s => !s.IsHost)
+                .OrderBy(s => s.PeerId)
+                .Select(s => (s.PeerId, s.EndpointIp))
+                .ToList();
+        }
         var byId = snapshots.ToDictionary(s => s.PeerId);
 
         bool chime = _participantsPrimed && _isInRoom;
@@ -1481,6 +1684,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 existing.IsSpeaking = snap.IsSpeaking;
                 existing.IsStreaming = snap.IsStreaming;
                 existing.StreamViewers = snap.StreamViewers;
+                existing.AvatarBase64 = snap.AvatarBase64;
             }
             else
             {
@@ -1504,6 +1708,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
         SyncLiveStreams();
         Chat.MentionNames = Participants.Where(p => !p.IsLocal).Select(p => p.Nickname).ToList();
+        Chat.SyncPeerAvatars(snapshots);
     }
 
     private void SyncLiveStreams()

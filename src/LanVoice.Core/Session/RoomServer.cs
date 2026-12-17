@@ -13,6 +13,7 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
 {
     public const int MaxPeers = 16;
     public const int MaxNicknameLength = 32;
+    public const int MaxAvatarBase64Length = 32_768;
     public const int MaxChatTextLength = ChatStore.MaxTextLength;
     public const int ChatHistorySize = 100;
     private const int MaxPendingHandshakes = 16;
@@ -28,6 +29,8 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
         public required string Nickname { get; set; }
         public required bool IsHost { get; init; }
         public bool IsMuted { get; set; }
+        public string? AvatarBase64 { get; set; }
+        public string? EndpointIp { get; init; }
         public volatile bool IsStreaming;
         public volatile int StreamViewers;
         public DateTime LastTypingUtc { get; set; } = DateTime.MinValue;
@@ -87,7 +90,7 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
             }
         }
 
-        public PeerInfo ToPeerInfo() => new(PeerId, Nickname, IsHost, IsMuted, IsStreaming, IsStreaming ? StreamViewers : 0);
+        public PeerInfo ToPeerInfo() => new(PeerId, Nickname, IsHost, IsMuted, IsStreaming, IsStreaming ? StreamViewers : 0, AvatarBase64, EndpointIp);
     }
 
     private readonly IPAddress _bindAddress;
@@ -223,6 +226,7 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
             SessionToken = sessionToken,
             Nickname = NormalizeNickname(nickname, "Хост"),
             IsHost = true,
+            EndpointIp = _bindAddress.ToString(),
             LocalControlSink = onControlMessage,
             LocalVoiceSink = onVoicePacket
         };
@@ -248,6 +252,11 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
             case ControlMessageType.MuteState when message.IsMuted.HasValue:
                 hostPeer.IsMuted = message.IsMuted.Value;
                 _ = BroadcastControlAsync(ControlMessage.CreatePeerMuteChanged(1, hostPeer.IsMuted), excludePeerId: 1);
+                break;
+
+            case ControlMessageType.AvatarUpdate:
+                hostPeer.AvatarBase64 = NormalizeAvatar(message.AvatarBase64);
+                _ = BroadcastControlAsync(ControlMessage.CreatePeerAvatarChanged(1, hostPeer.AvatarBase64), excludePeerId: 1);
                 break;
 
             case ControlMessageType.Leave:
@@ -364,6 +373,8 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
                         SessionToken = GenerateToken(),
                         Nickname = NormalizeNickname(first.Nickname, $"Участник {newId}"),
                         IsHost = false,
+                        AvatarBase64 = NormalizeAvatar(first.AvatarBase64),
+                        EndpointIp = remoteIp?.ToString(),
                         Tcp = tcp,
                         Stream = stream,
                         Outbound = outbound,
@@ -408,6 +419,11 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
                     case ControlMessageType.MuteState when msg.IsMuted.HasValue:
                         peer.IsMuted = msg.IsMuted.Value;
                         await BroadcastControlAsync(ControlMessage.CreatePeerMuteChanged(peer.PeerId, peer.IsMuted), excludePeerId: peer.PeerId).ConfigureAwait(false);
+                        break;
+
+                    case ControlMessageType.AvatarUpdate:
+                        peer.AvatarBase64 = NormalizeAvatar(msg.AvatarBase64);
+                        await BroadcastControlAsync(ControlMessage.CreatePeerAvatarChanged(peer.PeerId, peer.AvatarBase64), excludePeerId: peer.PeerId).ConfigureAwait(false);
                         break;
 
                     case var t when IsChatCommand(t):
@@ -660,6 +676,14 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
             if (id >= 2 && !_peers.ContainsKey(id))
                 return id;
         }
+    }
+
+    public static string? NormalizeAvatar(string? base64)
+    {
+        if (string.IsNullOrWhiteSpace(base64))
+            return null;
+        string trimmed = base64.Trim();
+        return trimmed.Length <= MaxAvatarBase64Length ? trimmed : null;
     }
 
     public static string NormalizeNickname(string? nickname, string fallback)

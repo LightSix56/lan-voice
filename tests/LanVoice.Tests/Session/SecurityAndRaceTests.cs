@@ -417,4 +417,40 @@ public class SecurityAndRaceTests
 
         Assert.True(refreshed > staleMs + 5_000, "Stream publish frame did not refresh peer LastSeenMs.");
     }
+
+    [Fact]
+    public async Task Avatar_AndEndpointIp_SyncAcrossPeersOnJoinAndLiveUpdate()
+    {
+        await using var server = new RoomServer(IPAddress.Loopback, port: 0);
+        await server.StartAsync();
+        await using var host = new VoiceClient();
+        await host.SetLocalAvatarAsync("aG9zdA==");
+        await host.ConnectLocalAsync(server, "Host");
+
+        await using var guest = new VoiceClient();
+        await guest.SetLocalAvatarAsync("Z3Vlc3Q=");
+        await guest.ConnectRemoteAsync(IPAddress.Loopback, IPAddress.Loopback, server.BoundPort, "Guest");
+
+        var deadline = DateTime.UtcNow.AddSeconds(2);
+        while (DateTime.UtcNow < deadline &&
+               (!host.GetParticipants().Any(p => p.Nickname == "Guest" && p.AvatarBase64 == "Z3Vlc3Q=") ||
+                !guest.GetParticipants().Any(p => p.Nickname == "Host" && p.AvatarBase64 == "aG9zdA==")))
+            await Task.Delay(25);
+
+        var guestSeenByHost = host.GetParticipants().Single(p => p.Nickname == "Guest");
+        Assert.Equal("Z3Vlc3Q=", guestSeenByHost.AvatarBase64);
+        Assert.Equal("127.0.0.1", guestSeenByHost.EndpointIp);
+
+        var hostSeenByGuest = guest.GetParticipants().Single(p => p.Nickname == "Host");
+        Assert.Equal("aG9zdA==", hostSeenByGuest.AvatarBase64);
+
+        // Live avatar update while connected
+        await guest.SetLocalAvatarAsync("bmV3X2F2YXRhcg==");
+        deadline = DateTime.UtcNow.AddSeconds(2);
+        while (DateTime.UtcNow < deadline &&
+               host.GetParticipants().Single(p => p.Nickname == "Guest").AvatarBase64 != "bmV3X2F2YXRhcg==")
+            await Task.Delay(25);
+
+        Assert.Equal("bmV3X2F2YXRhcg==", host.GetParticipants().Single(p => p.Nickname == "Guest").AvatarBase64);
+    }
 }

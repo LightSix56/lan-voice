@@ -15,8 +15,10 @@ namespace LanVoice.App;
 public partial class MainWindow : Window
 {
     private readonly MainViewModel _vm;
+    private readonly System.Windows.Threading.DispatcherTimer _gifSearchDebounce;
     private bool _chatAutoScroll = true;
     private ChatMessageItem? _reactionTarget;
+    private bool _gifsPrimed;
 
     public MainWindow()
     {
@@ -36,6 +38,15 @@ public partial class MainWindow : Window
                 container.BringIntoView();
         };
         ReactionChoices.ItemsSource = ChatViewModel.QuickReactions.Concat(ChatViewModel.EmojiPalette.Take(36)).Distinct().ToList();
+        _gifSearchDebounce = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Background, Dispatcher)
+        {
+            Interval = TimeSpan.FromMilliseconds(450)
+        };
+        _gifSearchDebounce.Tick += (_, _) =>
+        {
+            _gifSearchDebounce.Stop();
+            _ = _vm.Gifs.SearchAsync(GifSearchBox.Text);
+        };
     }
 
     // ---------------- Room / voice ----------------
@@ -43,6 +54,7 @@ public partial class MainWindow : Window
     private void RefreshInterfaces_Click(object sender, RoutedEventArgs e) => _vm.RefreshInterfaces();
     private async void CreateRoom_Click(object sender, RoutedEventArgs e) => await _vm.CreateRoomAsync();
     private async void JoinRoom_Click(object sender, RoutedEventArgs e) => await _vm.JoinRoomAsync();
+    private async void QuickConnect_Click(object sender, RoutedEventArgs e) => await _vm.QuickConnectAsync();
     private async void LeaveRoom_Click(object sender, RoutedEventArgs e) => await _vm.LeaveRoomAsync();
     private void CopyAddress_Click(object sender, RoutedEventArgs e) => _vm.CopyHostAddress();
     private void GeneratePassword_Click(object sender, RoutedEventArgs e) => _vm.GenerateRoomPassword();
@@ -53,6 +65,20 @@ public partial class MainWindow : Window
     private async void ToggleShare_Click(object sender, RoutedEventArgs e) => await _vm.ToggleShareAsync();
     private void PttKey_Click(object sender, RoutedEventArgs e) => _vm.BeginPushToTalkKeyCapture();
     private void CancelReconnect_Click(object sender, RoutedEventArgs e) => _vm.CancelReconnect();
+
+    private async void PickAvatar_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "Выберите аватар",
+            Filter = "Изображения|*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif",
+            CheckFileExists = true
+        };
+        if (dialog.ShowDialog(this) == true)
+            await _vm.SetLocalAvatarFromFileAsync(dialog.FileName);
+    }
+
+    private async void ClearAvatar_Click(object sender, RoutedEventArgs e) => await _vm.ClearLocalAvatarAsync();
 
     private async void JoinDiscovered_Click(object sender, RoutedEventArgs e)
     {
@@ -120,7 +146,12 @@ public partial class MainWindow : Window
                 if (files is { Count: > 0 })
                     await _vm.Chat.SendFilesAsync(files);
             }
-            else if (Clipboard.ContainsImage() && !Clipboard.ContainsText())
+            else if (TryExtractClipboardImageBytes(out byte[]? rawImageBytes, out string? rawExt))
+            {
+                e.Handled = true;
+                await _vm.Chat.SendImageBytesAsync(rawImageBytes!, rawExt!);
+            }
+            else if (Clipboard.ContainsImage() && ShouldPreferClipboardImageOverText())
             {
                 e.Handled = true;
                 var image = Clipboard.GetImage();
@@ -136,6 +167,47 @@ public partial class MainWindow : Window
         {
             _vm.Chat.SendErrorStatus($"Не удалось вставить из буфера обмена: {ex.Message}");
         }
+    }
+
+    private static bool TryExtractClipboardImageBytes(out byte[]? bytes, out string? ext)
+    {
+        bytes = null;
+        ext = null;
+        (string Format, string Ext)[] formats = [("PNG", ".png"), ("image/png", ".png"), ("GIF", ".gif"), ("image/gif", ".gif"), ("JFIF", ".jpg"), ("image/jpeg", ".jpg")];
+        foreach (var (fmt, extension) in formats)
+        {
+            if (!Clipboard.ContainsData(fmt))
+                continue;
+            object? data = Clipboard.GetData(fmt);
+            if (data is MemoryStream ms && ms.Length > 0)
+            {
+                bytes = ms.ToArray();
+                ext = extension;
+                return true;
+            }
+            if (data is byte[] arr && arr.Length > 0)
+            {
+                bytes = arr;
+                ext = extension;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool ShouldPreferClipboardImageOverText()
+    {
+        if (!Clipboard.ContainsText())
+            return true;
+        string text = Clipboard.GetText().Trim();
+        if (text.Length == 0)
+            return true;
+        // Browsers often put the image URL in text alongside the copied bitmap.
+        if (!text.Contains(' ') && !text.Contains('\n') &&
+            (text.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+             text.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
+            return true;
+        return false;
     }
 
     private async void AttachFile_Click(object sender, RoutedEventArgs e)
@@ -187,7 +259,63 @@ public partial class MainWindow : Window
     private void Picker_Click(object sender, RoutedEventArgs e)
     {
         _vm.Stickers.EnsureBuiltInPack();
+        if (PickerTabs.SelectedItem == GifTab)
+            PickerTabs.SelectedIndex = 1; // Stickers
         PickerPopup.IsOpen = !PickerPopup.IsOpen;
+    }
+
+    private void GifPicker_Click(object sender, RoutedEventArgs e)
+    {
+        PickerTabs.SelectedItem = GifTab;
+        PickerPopup.IsOpen = true;
+        if (!_gifsPrimed)
+        {
+            _gifsPrimed = true;
+            _ = _vm.Gifs.SearchAsync(GifSearchBox.Text);
+        }
+        Dispatcher.BeginInvoke(() => GifSearchBox.Focus());
+    }
+
+    private void PickerTabs_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (PickerPopup.IsOpen && PickerTabs.SelectedItem == GifTab && !_gifsPrimed)
+        {
+            _gifsPrimed = true;
+            _ = _vm.Gifs.SearchAsync(GifSearchBox.Text);
+        }
+    }
+
+    private void GifSearchBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        _gifSearchDebounce.Stop();
+        _gifSearchDebounce.Start();
+    }
+
+    private void GifSearchBox_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter)
+        {
+            e.Handled = true;
+            _gifSearchDebounce.Stop();
+            _ = _vm.Gifs.SearchAsync(GifSearchBox.Text);
+        }
+    }
+
+    private async void GifResult_Click(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is not GifSearchItem gif)
+            return;
+        PickerPopup.IsOpen = false;
+        try
+        {
+            string localGif = await _vm.Gifs.DownloadForSendAsync(gif);
+            await _vm.Chat.SendFilesAsync([localGif], deleteAfterUpload: true);
+        }
+        catch (Exception ex)
+        {
+            _vm.Chat.SendErrorStatus($"Не удалось отправить GIF: {ex.Message}");
+        }
+        ChatInput.Focus();
     }
 
     private void Emoji_Click(object sender, RoutedEventArgs e)

@@ -160,6 +160,11 @@
                         <Ellipse Fill="{Binding AvatarBrush}"/>
                         <TextBlock Text="{Binding Initials}" Foreground="#111214" FontWeight="Bold" FontSize="13"
                                    HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        <Ellipse Visibility="{Binding HasAvatarImage, Converter={StaticResource BoolToVis}}">
+                            <Ellipse.Fill>
+                                <ImageBrush ImageSource="{Binding AvatarImage}" Stretch="UniformToFill"/>
+                            </Ellipse.Fill>
+                        </Ellipse>
                         <Ellipse StrokeThickness="3" Margin="-3">
                             <Ellipse.Style>
                                 <Style TargetType="Ellipse">
@@ -250,15 +255,39 @@
 
                     <Grid Margin="0,0,0,10">
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="56"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="42"/>
                             <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
-                        <TextBlock Text="Ник:" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="12"/>
-                        <TextBox Grid.Column="1" Text="{Binding Nickname, UpdateSourceTrigger=PropertyChanged}" IsEnabled="{Binding IsNotInRoom}"
+                        <Button Grid.Column="0" Click="PickAvatar_Click" Width="34" Height="34" Padding="0" Margin="0,0,8,0"
+                                Background="Transparent" ToolTip="Нажмите, чтобы выбрать аватар (правый клик — сбросить)">
+                            <Button.ContextMenu>
+                                <ContextMenu>
+                                    <MenuItem Header="🖼 Выбрать аватар…" Click="PickAvatar_Click"/>
+                                    <MenuItem Header="🗑 Сбросить аватар" Click="ClearAvatar_Click"/>
+                                </ContextMenu>
+                            </Button.ContextMenu>
+                            <Grid Width="34" Height="34">
+                                <Ellipse Fill="#3B82F6"/>
+                                <TextBlock Text="{Binding LocalInitials}" Foreground="White" FontWeight="Bold" FontSize="13"
+                                           HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                <Ellipse Visibility="{Binding HasLocalAvatar, Converter={StaticResource BoolToVis}}">
+                                    <Ellipse.Fill>
+                                        <ImageBrush ImageSource="{Binding LocalAvatarImage}" Stretch="UniformToFill"/>
+                                    </Ellipse.Fill>
+                                </Ellipse>
+                            </Grid>
+                        </Button>
+                        <TextBlock Grid.Column="1" Text="Ник:" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="12"/>
+                        <TextBox Grid.Column="2" Text="{Binding Nickname, UpdateSourceTrigger=PropertyChanged}" IsEnabled="{Binding IsNotInRoom}"
                                  MaxLength="32"/>
                     </Grid>
 
                     <StackPanel Visibility="{Binding IsNotInRoom, Converter={StaticResource BoolToVis}}">
+                        <Button Content="⚡ Быстрый вход (авто-хост)" Background="#16A34A" Click="QuickConnect_Click"
+                                IsEnabled="{Binding IsNotBusy}" Margin="0,0,0,8" FontFamily="Segoe UI Emoji, Segoe UI"
+                                ToolTip="Войдёт в активную комнату в сети. Если хост не в сети — автоматически создаст комнату на вашем ПК, чтобы друзья смогли подключиться."/>
+
                         <Border Background="#11161F" CornerRadius="7" Padding="8,5" Margin="0,0,0,10">
                             <Grid>
                                 <Grid.ColumnDefinitions>
@@ -480,8 +509,8 @@
                                 <Slider Minimum="0" Maximum="100" Value="{Binding VadThresholdPercent}" Margin="0,0,0,8"/>
                             </StackPanel>
 
-                            <CheckBox Content="Шумоподавление микрофона" IsChecked="{Binding NoiseSuppression}"
-                                      ToolTip="Убирает ровный фоновый шум: вентилятор, гул. Немного меняет тембр голоса."/>
+                            <CheckBox Content="Шумоподавление микрофона (ИИ RNNoise)" IsChecked="{Binding NoiseSuppression}"
+                                      ToolTip="Нейросетевой шумодав: убирает чавканье, клавиатуру, вентиляторы и фоновый шум, почти не затрагивая голос."/>
                             <CheckBox Content="Автовыравнивание громкости собеседников (AGC)" IsChecked="{Binding AutoGainEnabled}"
                                       ToolTip="Автоматически подтягивает тихие микрофоны друзей и приглушает слишком громкие до единого комфортного уровня."/>
                             <StackPanel Visibility="{Binding AutoGainEnabled, Converter={StaticResource BoolToVis}}" Margin="0,2,0,6">
@@ -602,6 +631,11 @@
                                         <Ellipse Fill="{Binding NickBrush}"/>
                                         <TextBlock Text="{Binding Initials}" Foreground="#111214" FontWeight="Bold"
                                                    HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                        <Ellipse Visibility="{Binding HasAvatarImage, Converter={StaticResource BoolToVis}}">
+                                            <Ellipse.Fill>
+                                                <ImageBrush ImageSource="{Binding AvatarImage}" Stretch="UniformToFill"/>
+                                            </Ellipse.Fill>
+                                        </Ellipse>
                                     </Grid>
 
                                     <StackPanel Grid.Row="1" Grid.Column="1" Margin="0,0,0,2">
@@ -783,6 +817,7 @@
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="Auto"/>
                         <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
                     <Button Grid.Column="0" Content="📎" Background="#2A303D" Padding="11,6" Margin="0,0,6,0" FontSize="14"
                             FontFamily="Segoe UI Emoji" VerticalAlignment="Bottom" Click="AttachFile_Click" ToolTip="Отправить файлы"/>
@@ -804,16 +839,60 @@
                             </TextBlock.Style>
                         </TextBlock>
                     </Grid>
-                    <Button x:Name="PickerButton" Grid.Column="2" Content="😊" Background="#2A303D" Padding="10,6" Margin="6,0,0,0" FontSize="14"
-                            FontFamily="Segoe UI Emoji" VerticalAlignment="Bottom" Click="Picker_Click" ToolTip="Эмодзи и стикеры"/>
-                    <Button Grid.Column="3" Content="➤" Padding="13,6" Margin="6,0,0,0" FontSize="14" VerticalAlignment="Bottom"
+                    <Button x:Name="GifButton" Grid.Column="2" Content="GIF" Background="#2A303D" Padding="9,6" Margin="6,0,0,0" FontSize="12"
+                            FontWeight="Bold" VerticalAlignment="Bottom" Click="GifPicker_Click" ToolTip="Поиск GIF (Giphy)"/>
+                    <Button x:Name="PickerButton" Grid.Column="3" Content="😊" Background="#2A303D" Padding="10,6" Margin="6,0,0,0" FontSize="14"
+                            FontFamily="Segoe UI Emoji" VerticalAlignment="Bottom" Click="Picker_Click" ToolTip="Эмодзи, стикеры и GIF"/>
+                    <Button Grid.Column="4" Content="➤" Padding="13,6" Margin="6,0,0,0" FontSize="14" VerticalAlignment="Bottom"
                             Click="SendChat_Click" ToolTip="Отправить (Enter)"/>
 
-                    <!-- Эмодзи и стикеры -->
+                    <!-- Эмодзи, стикеры и GIF -->
                     <Popup x:Name="PickerPopup" PlacementTarget="{Binding ElementName=PickerButton}" Placement="Top"
                            StaysOpen="False" AllowsTransparency="True" HorizontalOffset="-330" VerticalOffset="-6">
-                        <Border Background="#111214" BorderBrush="#2E3644" BorderThickness="1" CornerRadius="8" Width="372" Height="360" Padding="6">
-                            <TabControl Background="Transparent" BorderThickness="0">
+                        <Border Background="#111214" BorderBrush="#2E3644" BorderThickness="1" CornerRadius="8" Width="372" Height="380" Padding="6">
+                            <TabControl x:Name="PickerTabs" Background="Transparent" BorderThickness="0" SelectionChanged="PickerTabs_SelectionChanged">
+                                <TabItem x:Name="GifTab" Header="GIF">
+                                    <Grid Margin="0,4,0,0">
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="Auto"/>
+                                            <RowDefinition Height="Auto"/>
+                                            <RowDefinition Height="*"/>
+                                        </Grid.RowDefinitions>
+                                        <Grid Grid.Row="0" Margin="2,0,2,4">
+                                            <TextBox x:Name="GifSearchBox" TextChanged="GifSearchBox_TextChanged" KeyDown="GifSearchBox_KeyDown"/>
+                                            <TextBlock Text="Поиск GIF (например: Майнкрафт)…" Foreground="#6B7280" Margin="10,7,10,0"
+                                                       IsHitTestVisible="False" FontSize="12">
+                                                <TextBlock.Style>
+                                                    <Style TargetType="TextBlock">
+                                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding Text, ElementName=GifSearchBox}" Value="">
+                                                                <Setter Property="Visibility" Value="Visible"/>
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </TextBlock.Style>
+                                            </TextBlock>
+                                        </Grid>
+                                        <TextBlock Grid.Row="1" Text="{Binding Gifs.StatusText}" Foreground="#9CA3AF" FontSize="11" Margin="4,0,4,4"/>
+                                        <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto">
+                                            <ItemsControl ItemsSource="{Binding Gifs.Results}">
+                                                <ItemsControl.ItemsPanel>
+                                                    <ItemsPanelTemplate><WrapPanel/></ItemsPanelTemplate>
+                                                </ItemsControl.ItemsPanel>
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <Button Click="GifResult_Click" Background="#1D222B" Padding="0" Margin="3" Width="162" Height="110"
+                                                                ToolTip="Нажмите, чтобы отправить GIF в чат">
+                                                            <Image controls:AnimatedImage.Path="{Binding LocalPreviewPath}" Stretch="UniformToFill"
+                                                                   Width="162" Height="110"/>
+                                                        </Button>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                        </ScrollViewer>
+                                    </Grid>
+                                </TabItem>
                                 <TabItem Header="Стикеры">
                                     <ScrollViewer VerticalScrollBarVisibility="Auto">
                                         <StackPanel>

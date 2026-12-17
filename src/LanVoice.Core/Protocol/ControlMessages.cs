@@ -38,7 +38,11 @@ public enum ControlMessageType
     DataHello,
     DataAccepted,
     DataRejected,
-    UploadComplete
+    UploadComplete,
+
+    // Avatars (control channel)
+    AvatarUpdate,
+    PeerAvatarChanged
 }
 
 public enum DataPurpose
@@ -49,7 +53,15 @@ public enum DataPurpose
     StreamSubscribe
 }
 
-public sealed record PeerInfo(ushort PeerId, string Nickname, bool IsHost, bool IsMuted, bool IsStreaming = false, int StreamViewers = 0);
+public sealed record PeerInfo(
+    ushort PeerId,
+    string Nickname,
+    bool IsHost,
+    bool IsMuted,
+    bool IsStreaming = false,
+    int StreamViewers = 0,
+    string? AvatarBase64 = null,
+    string? EndpointIp = null);
 
 public sealed record ChatAttachment(string FileId, string FileName, long FileSize, bool IsImage, bool IsSticker = false);
 
@@ -92,10 +104,17 @@ public sealed record ControlMessage(
     bool? IsSticker = null,
     int? ViewerCount = null,
     string? RoomId = null,
-    string? VoiceKey = null)
+    string? VoiceKey = null,
+    string? AvatarBase64 = null)
 {
-    public static ControlMessage CreateJoinRequest(string nickname) =>
-        new(ControlMessageType.JoinRequest, ProtocolVersion: AudioConstants.ProtocolVersion, Nickname: nickname);
+    public static ControlMessage CreateJoinRequest(string nickname, string? avatarBase64 = null) =>
+        new(ControlMessageType.JoinRequest, ProtocolVersion: AudioConstants.ProtocolVersion, Nickname: nickname, AvatarBase64: avatarBase64);
+
+    public static ControlMessage CreateAvatarUpdate(string? avatarBase64) =>
+        new(ControlMessageType.AvatarUpdate, AvatarBase64: avatarBase64 ?? string.Empty);
+
+    public static ControlMessage CreatePeerAvatarChanged(ushort peerId, string? avatarBase64) =>
+        new(ControlMessageType.PeerAvatarChanged, PeerId: peerId, AvatarBase64: avatarBase64 ?? string.Empty);
 
     public static ControlMessage CreateJoinAccepted(ushort peerId, uint sessionToken, List<PeerInfo> peers, string? roomId = null, string? voiceKey = null) =>
         new(ControlMessageType.JoinAccepted, PeerId: peerId, SessionToken: sessionToken, Peers: peers, RoomId: roomId, VoiceKey: voiceKey);

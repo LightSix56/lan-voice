@@ -16,7 +16,9 @@ public sealed record ParticipantSnapshot(
     bool IsSpeaking,
     float Volume,
     bool IsStreaming = false,
-    int StreamViewers = 0);
+    int StreamViewers = 0,
+    string? AvatarBase64 = null,
+    string? EndpointIp = null);
 
 public sealed partial class VoiceClient : IAsyncDisposable
 {
@@ -31,6 +33,8 @@ public sealed partial class VoiceClient : IAsyncDisposable
         public bool IsMuted { get; set; }
         public bool IsStreaming { get; set; }
         public int StreamViewers { get; set; }
+        public string? AvatarBase64 { get; set; }
+        public string? EndpointIp { get; set; }
         public float Volume { get; set; } = 1.0f;
         public long LastVoiceTickMs { get; set; } = -1;
         public JitterBuffer Jitter { get; } = new();
@@ -131,6 +135,8 @@ public sealed partial class VoiceClient : IAsyncDisposable
     private volatile bool _isLocalSpeaking;
     private volatile int _rttMs;
     private string _localNickname = "Я";
+    private string? _localAvatarBase64;
+    private string? _localEndpointIp;
     private bool _localIsHost;
     private bool _encoderDisposed;
     private volatile bool _pushToTalkEnabled;
@@ -194,6 +200,16 @@ public sealed partial class VoiceClient : IAsyncDisposable
     public float LocalMicLevelPercent { get; private set; }
     public bool IsLocalSpeaking => _isLocalSpeaking;
 
+    public string? LocalAvatarBase64 => _localAvatarBase64;
+
+    public async Task SetLocalAvatarAsync(string? avatarBase64)
+    {
+        _localAvatarBase64 = RoomServer.NormalizeAvatar(avatarBase64);
+        if (_isConnected)
+            await SendControlAsync(ControlMessage.CreateAvatarUpdate(_localAvatarBase64), CancellationToken.None).ConfigureAwait(false);
+        ParticipantsChanged?.Invoke();
+    }
+
     public int VadThresholdPercent
     {
         get => _vad.ThresholdPercent;
@@ -221,6 +237,7 @@ public sealed partial class VoiceClient : IAsyncDisposable
         LocalPeerId = result.PeerId;
         _sessionToken = result.SessionToken;
         RoomId = result.RoomId;
+        _localEndpointIp = server.BindAddress.ToString();
         SyncPeerList(result.Peers);
         _isConnected = true;
         if (result.ChatHistory != null)
@@ -230,6 +247,8 @@ public sealed partial class VoiceClient : IAsyncDisposable
         }
         if (_isMuted)
             server.SendLocalControl(ControlMessage.CreateMuteState(true));
+        if (!string.IsNullOrEmpty(_localAvatarBase64))
+            server.SendLocalControl(ControlMessage.CreateAvatarUpdate(_localAvatarBase64));
         ParticipantsChanged?.Invoke();
         return Task.CompletedTask;
     }
@@ -287,7 +306,7 @@ public sealed partial class VoiceClient : IAsyncDisposable
             var rawStream = tcp.GetStream();
             secureStream = await SecureTransport.HandshakeClientAsync(rawStream, password, connectTimeout.Token).ConfigureAwait(false);
 
-            await ControlFraming.WriteAsync(secureStream, ControlMessage.CreateJoinRequest(_localNickname), connectTimeout.Token).ConfigureAwait(false);
+            await ControlFraming.WriteAsync(secureStream, ControlMessage.CreateJoinRequest(_localNickname, _localAvatarBase64), connectTimeout.Token).ConfigureAwait(false);
             var reply = await ControlFraming.ReadAsync(secureStream, connectTimeout.Token).ConfigureAwait(false);
 
             if (reply == null)
@@ -320,6 +339,7 @@ public sealed partial class VoiceClient : IAsyncDisposable
             LocalPeerId = reply.PeerId.Value;
             _sessionToken = reply.SessionToken.Value;
             RoomId = reply.RoomId ?? "";
+            _localEndpointIp = bindAddress.ToString();
             _lastPongMs = _clock.ElapsedMilliseconds;
             Volatile.Write(ref _lastServerActivityMs, _lastPongMs);
             _lastUdpSentMs = 0;
@@ -396,7 +416,9 @@ public sealed partial class VoiceClient : IAsyncDisposable
                 _isLocalSpeaking && !_isMuted,
                 1.0f,
                 _isLocalStreaming,
-                _isLocalStreaming ? _localStreamViewers : 0));
+                _isLocalStreaming ? _localStreamViewers : 0,
+                _localAvatarBase64,
+                _localEndpointIp));
         }
 
         foreach (var peer in _remotePeers.Values.OrderBy(p => p.PeerId))
@@ -410,7 +432,9 @@ public sealed partial class VoiceClient : IAsyncDisposable
                 speaking,
                 peer.Volume,
                 peer.IsStreaming,
-                peer.IsStreaming ? peer.StreamViewers : 0));
+                peer.IsStreaming ? peer.StreamViewers : 0,
+                peer.AvatarBase64,
+                peer.EndpointIp));
         }
 
         return list;
@@ -647,6 +671,14 @@ public sealed partial class VoiceClient : IAsyncDisposable
                 }
                 break;
 
+            case ControlMessageType.PeerAvatarChanged when msg.PeerId.HasValue:
+                if (_remotePeers.TryGetValue(msg.PeerId.Value, out var avatarPeer))
+                {
+                    avatarPeer.AvatarBase64 = RoomServer.NormalizeAvatar(msg.AvatarBase64);
+                    ParticipantsChanged?.Invoke();
+                }
+                break;
+
             case ControlMessageType.ChatMessage when msg.Chat != null:
                 bool isNew;
                 lock (_seenChatIds) isNew = _seenChatIds.Add(msg.Chat.MessageId);
@@ -707,6 +739,8 @@ public sealed partial class VoiceClient : IAsyncDisposable
             existing.IsMuted = p.IsMuted;
             existing.IsStreaming = p.IsStreaming;
             existing.StreamViewers = p.StreamViewers;
+            existing.AvatarBase64 = p.AvatarBase64;
+            existing.EndpointIp = p.EndpointIp ?? existing.EndpointIp;
             return;
         }
 
@@ -717,7 +751,9 @@ public sealed partial class VoiceClient : IAsyncDisposable
             IsHost = p.IsHost,
             IsMuted = p.IsMuted,
             IsStreaming = p.IsStreaming,
-            StreamViewers = p.StreamViewers
+            StreamViewers = p.StreamViewers,
+            AvatarBase64 = p.AvatarBase64,
+            EndpointIp = p.EndpointIp
         };
 
         if (!_remotePeers.TryAdd(p.PeerId, created))
