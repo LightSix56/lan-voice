@@ -19,6 +19,8 @@ public partial class MainWindow : Window
     private bool _chatAutoScroll = true;
     private ChatMessageItem? _reactionTarget;
     private bool _gifsPrimed;
+    private bool _sidebarCollapsed;
+    private GridLength _savedStageHeight = new(280);
 
     public MainWindow()
     {
@@ -37,6 +39,12 @@ public partial class MainWindow : Window
             if (MessageList.ItemContainerGenerator.ContainerFromItem(item) is FrameworkElement container)
                 container.BringIntoView();
         };
+        _vm.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(MainViewModel.IsInRoom))
+                UpdateStageVisibility();
+        };
+        UpdateStageVisibility();
         ReactionChoices.ItemsSource = ChatViewModel.QuickReactions.Concat(ChatViewModel.EmojiPalette.Take(36)).Distinct().ToList();
         _gifSearchDebounce = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Background, Dispatcher)
         {
@@ -52,6 +60,41 @@ public partial class MainWindow : Window
     // ---------------- Room / voice ----------------
 
     private void RefreshInterfaces_Click(object sender, RoutedEventArgs e) => _vm.RefreshInterfaces();
+
+    private void ToggleSidebar_Click(object sender, RoutedEventArgs e)
+    {
+        _sidebarCollapsed = !_sidebarCollapsed;
+        SidebarColumn.Width = _sidebarCollapsed ? new GridLength(0) : new GridLength(335);
+        SidebarPanel.Visibility = _sidebarCollapsed ? Visibility.Collapsed : Visibility.Visible;
+        var expandVis = _sidebarCollapsed ? Visibility.Visible : Visibility.Collapsed;
+        ExpandSidebarStageBtn.Visibility = expandVis;
+        ExpandSidebarChatBtn.Visibility = expandVis;
+    }
+
+    private void UpdateStageVisibility()
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            if (!Dispatcher.HasShutdownStarted)
+                Dispatcher.BeginInvoke(UpdateStageVisibility);
+            return;
+        }
+
+        if (_vm.IsInRoom)
+        {
+            StageRow.MinHeight = 130;
+            StageRow.Height = _savedStageHeight.Value > 0 ? _savedStageHeight : new GridLength(280);
+            SplitterRow.Height = new GridLength(10);
+        }
+        else
+        {
+            if (StageRow.Height.IsAbsolute && StageRow.Height.Value >= 130)
+                _savedStageHeight = StageRow.Height;
+            StageRow.MinHeight = 0;
+            StageRow.Height = new GridLength(0);
+            SplitterRow.Height = new GridLength(0);
+        }
+    }
     private async void CreateRoom_Click(object sender, RoutedEventArgs e) => await _vm.CreateRoomAsync();
     private async void JoinRoom_Click(object sender, RoutedEventArgs e) => await _vm.JoinRoomAsync();
     private async void QuickConnect_Click(object sender, RoutedEventArgs e) => await _vm.QuickConnectAsync();
@@ -92,7 +135,42 @@ public partial class MainWindow : Window
     private void WatchStream_Click(object sender, RoutedEventArgs e)
     {
         if ((sender as FrameworkElement)?.DataContext is ParticipantViewItem participant)
-            _vm.WatchStream(participant);
+            _vm.WatchInlineStream(participant);
+    }
+
+    private void InlineStreamTile_Click(object sender, MouseButtonEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is InlineStreamViewItem stream)
+        {
+            _vm.ToggleFocusStream(stream);
+            e.Handled = true;
+        }
+    }
+
+    private void FocusedStream_Click(object sender, MouseButtonEventArgs e)
+    {
+        _vm.ToggleFocusStream(null);
+        e.Handled = true;
+    }
+
+    private void CollapseFocusedStream_Click(object sender, RoutedEventArgs e) => _vm.ToggleFocusStream(null);
+
+    private void InlineStreamMute_Click(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is InlineStreamViewItem stream)
+        {
+            stream.ToggleMute();
+            e.Handled = true;
+        }
+    }
+
+    private void InlineStreamClose_Click(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is InlineStreamViewItem stream)
+        {
+            _vm.CloseInlineStream(stream);
+            e.Handled = true;
+        }
     }
 
     private void ParticipantLocalMute_Click(object sender, RoutedEventArgs e)

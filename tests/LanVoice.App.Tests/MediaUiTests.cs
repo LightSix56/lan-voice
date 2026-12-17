@@ -170,4 +170,103 @@ public class MediaUiTests
         Assert.EndsWith("/giphy.gif", items[0].FullUrl);
         Assert.Equal("5yLX3Z4fdTFGXsjtaJ", items[1].Id);
     }
+
+    [Fact]
+    public void DesktopShortcut_CreatesOnceInTempDirectory_AndSkipsNonLanVoiceExe()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"lv-lnk-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            string fakeExe = Path.Combine(tempDir, "LanVoice.exe");
+            File.WriteAllBytes(fakeExe, [0x4D, 0x5A]);
+
+            Assert.True(DesktopShortcut.EnsureCreated(tempDir, fakeExe));
+            Assert.True(File.Exists(Path.Combine(tempDir, "LanVoice.lnk")));
+
+            // Second call must skip because shortcut already exists
+            Assert.False(DesktopShortcut.EnsureCreated(tempDir, fakeExe));
+
+            // Non-LanVoice executable (like testhost.exe) must never create a shortcut
+            string otherExe = Path.Combine(tempDir, "testhost.exe");
+            File.WriteAllBytes(otherExe, [0x4D, 0x5A]);
+            Assert.False(DesktopShortcut.EnsureCreated(tempDir, otherExe));
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void InlineStream_OpensInMainWindow_TogglesMuteAndFocus_WithoutPopupWindow()
+    {
+        MainWindowEndToEndTests.RunSta(async () =>
+        {
+            MainWindowEndToEndTests.EnsureApp();
+            using var enc = new H264VideoEncoder(320, 180, fps: 30, bitrateBps: 1_000_000);
+            byte[] bgra = new byte[320 * 4 * 180];
+            Array.Fill(bgra, (byte)180);
+            var packets = enc.EncodeBgra(bgra, 320, 180, 320 * 4, forceKeyframe: true);
+            Assert.NotEmpty(packets);
+
+            await using var server = new LanVoice.Core.Session.RoomServer(System.Net.IPAddress.Loopback, port: 0);
+            await server.StartAsync();
+            await using var streamer = new LanVoice.Core.Session.VoiceClient();
+            await streamer.ConnectLocalAsync(server, "Streamer");
+
+            var window = new MainWindow { WindowStartupLocation = WindowStartupLocation.Manual, Left = -4000, ShowActivated = false };
+            window.Show();
+            var vm = (LanVoice.App.ViewModels.MainViewModel)window.DataContext;
+            vm.SoundsEnabled = false;
+            await vm.Client.ConnectRemoteAsync(System.Net.IPAddress.Loopback, System.Net.IPAddress.Loopback, server.BoundPort, "Viewer");
+
+            await using var share = await streamer.StartScreenShareAsync(CancellationToken.None);
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < deadline && vm.LiveStreams.Count == 0)
+                await Task.Delay(25);
+
+            // Stream must NOT auto-open when friend starts streaming
+            Assert.Empty(vm.ActiveInlineStreams);
+            Assert.Empty(vm.StreamWindows);
+
+            var streamerItem = vm.Participants.Single(p => p.Nickname == "Streamer");
+            vm.WatchInlineStream(streamerItem);
+
+            // Opens inline in the same window (no separate StreamHubWindow!)
+            Assert.Empty(vm.StreamWindows);
+            Assert.Single(vm.ActiveInlineStreams);
+            var tile = vm.ActiveInlineStreams[0];
+
+            foreach (var pkt in packets)
+                share.TrySendH264(pkt.IsKeyframe, pkt.Data);
+
+            deadline = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < deadline && tile.FrameSource == null)
+                await Task.Delay(25);
+            Assert.NotNull(tile.FrameSource);
+
+            // Mute/unmute inside small tile
+            Assert.False(tile.IsMuted);
+            tile.ToggleMute();
+            Assert.True(tile.IsMuted);
+            tile.ToggleMute();
+            Assert.False(tile.IsMuted);
+
+            // Click expands to full stage (hides tiles), second click collapses back
+            Assert.False(vm.IsStreamFocused);
+            vm.ToggleFocusStream(tile);
+            Assert.True(vm.IsStreamFocused);
+            Assert.Same(tile, vm.FocusedStream);
+            vm.ToggleFocusStream(tile);
+            Assert.False(vm.IsStreamFocused);
+            Assert.Null(vm.FocusedStream);
+
+            vm.CloseInlineStream(tile);
+            Assert.Empty(vm.ActiveInlineStreams);
+
+            await vm.Client.DisconnectAsync();
+            window.Close();
+        }, TimeSpan.FromSeconds(25));
+    }
 }

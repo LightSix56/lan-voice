@@ -309,6 +309,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public ObservableCollection<AudioDeviceItem> OutputDevices { get; } = [];
     public ObservableCollection<ParticipantViewItem> Participants { get; } = [];
     public ObservableCollection<ParticipantViewItem> LiveStreams { get; } = [];
+    public ObservableCollection<InlineStreamViewItem> ActiveInlineStreams { get; } = [];
     public ObservableCollection<CaptureTarget> CaptureTargets { get; } = [];
     public ObservableCollection<RoomAnnouncement> DiscoveredRooms { get; } = [];
     public bool HasDiscoveredRooms => DiscoveredRooms.Count > 0;
@@ -973,7 +974,73 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         OnPropertyChanged(nameof(ShareButtonText));
     }
 
-    /// <summary>Opens (or focuses) the stream window and switches it to this participant.</summary>
+    private InlineStreamViewItem? _focusedStream;
+
+    public InlineStreamViewItem? FocusedStream
+    {
+        get => _focusedStream;
+        private set
+        {
+            if (!ReferenceEquals(_focusedStream, value))
+            {
+                _focusedStream = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(IsStreamFocused));
+                OnPropertyChanged(nameof(IsNotStreamFocused));
+            }
+        }
+    }
+
+    public bool IsStreamFocused => _focusedStream != null;
+    public bool IsNotStreamFocused => _focusedStream == null;
+
+    /// <summary>Opens a stream inline as a tile inside the voice stage (Discord-style, no separate window).</summary>
+    public void WatchInlineStream(ParticipantViewItem participant)
+    {
+        if (!participant.CanWatch)
+            return;
+
+        var existing = ActiveInlineStreams.FirstOrDefault(s => s.PeerId == participant.PeerId);
+        if (existing != null)
+        {
+            ToggleFocusStream(existing);
+            return;
+        }
+
+        InlineStreamViewItem? tile = null;
+        tile = new InlineStreamViewItem(this, _dispatcher, participant.PeerId, participant.Nickname, ended => CloseInlineStream(ended));
+        ActiveInlineStreams.Add(tile);
+    }
+
+    public void ToggleFocusStream(InlineStreamViewItem? stream)
+    {
+        if (stream == null)
+        {
+            FocusedStream = null;
+            return;
+        }
+        FocusedStream = ReferenceEquals(_focusedStream, stream) ? null : stream;
+    }
+
+    public void CloseInlineStream(InlineStreamViewItem? stream)
+    {
+        if (stream == null)
+            return;
+        if (ReferenceEquals(_focusedStream, stream))
+            FocusedStream = null;
+        if (ActiveInlineStreams.Remove(stream))
+            stream.Dispose();
+    }
+
+    private void CloseAllInlineStreams()
+    {
+        FocusedStream = null;
+        foreach (var s in ActiveInlineStreams.ToList())
+            s.Dispose();
+        ActiveInlineStreams.Clear();
+    }
+
+    /// <summary>Opens (or focuses) the pop-out stream window and switches it to this participant.</summary>
     public void WatchStream(ParticipantViewItem participant)
     {
         if (!participant.CanWatch)
@@ -1004,6 +1071,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     private void CloseAllViewers()
     {
+        CloseAllInlineStreams();
         foreach (var hub in _hubs.ToList())
             hub.Close();
         _hubs.Clear();

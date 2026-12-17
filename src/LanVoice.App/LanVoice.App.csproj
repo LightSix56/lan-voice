@@ -7,14 +7,18 @@
     <UseWPF>true</UseWPF>
     <AssemblyName>LanVoice</AssemblyName>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Resources\app.ico</ApplicationIcon>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>4.3.0</Version>
+    <Version>4.4.1</Version>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="NAudio" Version="3.3.0" />
     <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
     <PackageReference Include="Vortice.MediaFoundation" Version="3.8.3" />
     <PackageReference Include="YellowDogMan.RRNoise.NET" Version="0.1.9" />
+  </ItemGroup>
+  <ItemGroup>
+    <Resource Include="Resources\app.ico" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="LanVoice.App.Tests" />
