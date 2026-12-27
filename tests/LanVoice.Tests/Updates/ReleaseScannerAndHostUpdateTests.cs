@@ -229,7 +229,7 @@ public class ReleaseScannerAndHostUpdateTests
         // Guest1 creates a new channel "CS2" and automatically enters it.
         await guest1.CreateChannelAsync("CS2");
         var deadline = DateTime.UtcNow.AddSeconds(5);
-        while (host.GetChannels().Count < 2 && DateTime.UtcNow < deadline)
+        while ((host.GetChannels().Count < 2 || guest1.LocalChannelId == 1) && DateTime.UtcNow < deadline)
             await Task.Delay(30);
 
         var cs2 = host.GetChannels().Single(c => c.Name == "CS2");
