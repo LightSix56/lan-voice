@@ -80,7 +80,27 @@ public partial class MainWindow : Window
                 UpdateStageVisibility();
                 UpdateOverlayVisibility(_vm.OverlayEnabled);
             }
+            else if (args.PropertyName == nameof(MainViewModel.FocusedStream))
+            {
+                FocusedAnnotationCanvas.Clear();
+            }
+            else if (args.PropertyName is nameof(MainViewModel.AnnotationColorHex) or nameof(MainViewModel.IsDrawModeActive))
+            {
+                SyncFocusedDrawUi();
+            }
         };
+        FocusedAnnotationCanvas.StrokeSegmentProduced += (pts, colorHex) =>
+        {
+            if (_vm.FocusedStream is { } focused)
+                _vm.SendStreamAnnotation(focused.PeerId, colorHex, pts);
+        };
+        FocusedAnnotationCanvas.VideoClicked += () => _vm.ToggleFocusStream(null);
+        _vm.StreamAnnotationReceived += pkt =>
+        {
+            if (_vm.FocusedStream is { } focused && focused.PeerId == pkt.StreamPeerId)
+                FocusedAnnotationCanvas.AddRemoteStroke(pkt.Points, pkt.ColorHex, pkt.FromNickname);
+        };
+        SyncFocusedDrawUi();
         UpdateStageVisibility();
         ReactionChoices.ItemsSource = ChatViewModel.QuickReactions.Concat(ChatViewModel.EmojiPalette.Take(36)).Distinct().ToList();
         _gifSearchDebounce = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Background, Dispatcher)
@@ -409,13 +429,32 @@ public partial class MainWindow : Window
         }
     }
 
-    private void FocusedStream_Click(object sender, MouseButtonEventArgs e)
+    private void CollapseFocusedStream_Click(object sender, RoutedEventArgs e) => _vm.ToggleFocusStream(null);
+
+    private void FocusedDrawMode_Click(object sender, RoutedEventArgs e)
     {
-        _vm.ToggleFocusStream(null);
-        e.Handled = true;
+        _vm.IsDrawModeActive = !_vm.IsDrawModeActive;
+        SyncFocusedDrawUi();
     }
 
-    private void CollapseFocusedStream_Click(object sender, RoutedEventArgs e) => _vm.ToggleFocusStream(null);
+    private void FocusedDrawColor_Click(object sender, RoutedEventArgs e)
+    {
+        _vm.CycleAnnotationColor();
+        SyncFocusedDrawUi();
+    }
+
+    private void SyncFocusedDrawUi()
+    {
+        FocusedDrawModeButton.Background = _vm.IsDrawModeActive
+            ? new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x3B, 0x82, 0xF6))
+            : new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x26, 0x30, 0x44));
+        try
+        {
+            if (System.Windows.Media.ColorConverter.ConvertFromString(_vm.AnnotationColorHex) is System.Windows.Media.Color c)
+                FocusedDrawColorDot.Fill = new System.Windows.Media.SolidColorBrush(c);
+        }
+        catch { }
+    }
 
     private void InlineStreamMute_Click(object sender, RoutedEventArgs e)
     {

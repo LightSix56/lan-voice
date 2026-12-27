@@ -227,6 +227,8 @@ public sealed partial class VoiceClient : IAsyncDisposable
     public event Action<SoundboardClipPacket>? SoundboardPlayed;
     /// <summary>Voice channels list or channel memberships changed.</summary>
     public event Action? ChannelsChanged;
+    /// <summary>Another peer drew a temporary annotation line over a live stream.</summary>
+    public event Action<StreamAnnotationPacket>? StreamAnnotationReceived;
 
     public ushort LocalPeerId { get; private set; }
     public int LocalChannelId => _localChannelId;
@@ -265,6 +267,14 @@ public sealed partial class VoiceClient : IAsyncDisposable
     {
         EnsureConnectedForChat();
         return SendControlAsync(ControlMessage.CreateChannelMovePeer(targetPeerId, channelId), CancellationToken.None);
+    }
+
+    public Task SendStreamAnnotationAsync(ushort streamPeerId, string colorHex, float[] points)
+    {
+        if (!IsConnected || points is not { Length: >= 2 })
+            return Task.CompletedTask;
+        var pkt = new StreamAnnotationPacket(streamPeerId, LocalPeerId, string.Empty, colorHex, points);
+        return SendControlAsync(ControlMessage.CreateStreamAnnotation(pkt), CancellationToken.None);
     }
 
     /// <summary>Identifier of the room (server instance) we are connected to.</summary>
@@ -828,6 +838,10 @@ public sealed partial class VoiceClient : IAsyncDisposable
 
             case ControlMessageType.SoundboardPlay when msg.Soundboard != null:
                 SoundboardPlayed?.Invoke(msg.Soundboard);
+                break;
+
+            case ControlMessageType.StreamAnnotation when msg.StreamAnnotation != null:
+                StreamAnnotationReceived?.Invoke(msg.StreamAnnotation);
                 break;
 
             case ControlMessageType.ChannelsUpdated:

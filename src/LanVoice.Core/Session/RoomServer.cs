@@ -45,6 +45,26 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
                 return false;
             return Interlocked.CompareExchange(ref _lastSoundboardMs, now, prev) == prev;
         }
+        private long _annotationWindowStartMs;
+        private int _annotationWindowCount;
+        private readonly object _annotationRateLock = new();
+        public bool TryAcquireAnnotationSlot(int maxPerSecond = 45)
+        {
+            long now = Environment.TickCount64;
+            lock (_annotationRateLock)
+            {
+                if (now - _annotationWindowStartMs >= 1000)
+                {
+                    _annotationWindowStartMs = now;
+                    _annotationWindowCount = 1;
+                    return true;
+                }
+                if (_annotationWindowCount >= maxPerSecond)
+                    return false;
+                _annotationWindowCount++;
+                return true;
+            }
+        }
         public TcpClient? Tcp { get; init; }
         public Stream? Stream { get; init; }
         public Channel<ControlMessage>? Outbound { get; init; }
@@ -312,6 +332,10 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
                 MusicCommandReceived?.Invoke(1, hostPeer.Nickname, message.MusicAction!, message.MusicTarget);
                 break;
 
+            case ControlMessageType.StreamAnnotation when message.StreamAnnotation is { } ann:
+                _ = HandleStreamAnnotationAsync(hostPeer, ann);
+                break;
+
             case ControlMessageType.Leave:
                 LeaveLocal();
                 break;
@@ -503,6 +527,10 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
 
                     case ControlMessageType.MusicCommand when !string.IsNullOrWhiteSpace(msg.MusicAction):
                         MusicCommandReceived?.Invoke(peer.PeerId, peer.Nickname, msg.MusicAction!, msg.MusicTarget);
+                        break;
+
+                    case ControlMessageType.StreamAnnotation when msg.StreamAnnotation is { } ann:
+                        await HandleStreamAnnotationAsync(peer, ann).ConfigureAwait(false);
                         break;
 
                     case ControlMessageType.Leave:
@@ -733,6 +761,61 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
             .Select(kvp => SendToPeerAsync(kvp.Value, msg, ct))
             .ToArray();
         return Task.WhenAll(sends);
+    }
+
+    private Task HandleStreamAnnotationAsync(ConnectedPeer peer, StreamAnnotationPacket packet)
+    {
+        if (!_streams.ContainsKey(packet.StreamPeerId))
+            return Task.CompletedTask;
+
+        if (packet.Points is not { Length: >= 2 and <= 128 } pts || (pts.Length & 1) != 0)
+            return Task.CompletedTask;
+
+        if (!peer.TryAcquireAnnotationSlot())
+            return Task.CompletedTask;
+
+        var cleanPts = new float[pts.Length];
+        for (int i = 0; i < pts.Length; i++)
+        {
+            float v = pts[i];
+            if (!float.IsFinite(v))
+                return Task.CompletedTask;
+            cleanPts[i] = MathF.Round(Math.Clamp(v, 0f, 1f), 4);
+        }
+
+        string color = NormalizeHexColor(packet.ColorHex);
+        var sanitized = new StreamAnnotationPacket(
+            StreamPeerId: packet.StreamPeerId,
+            FromPeerId: peer.PeerId,
+            FromNickname: peer.Nickname,
+            ColorHex: color,
+            Points: cleanPts);
+
+        return BroadcastControlAsync(ControlMessage.CreateStreamAnnotation(sanitized), excludePeerId: peer.PeerId);
+    }
+
+    private static string NormalizeHexColor(string? hex)
+    {
+        if (!string.IsNullOrWhiteSpace(hex))
+        {
+            string s = hex.Trim();
+            if (s.Length == 7 && s[0] == '#')
+            {
+                bool valid = true;
+                for (int i = 1; i < 7; i++)
+                {
+                    char c = s[i];
+                    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+                    {
+                        valid = false;
+                        break;
+                    }
+                }
+                if (valid)
+                    return s;
+            }
+        }
+        return "#FF3B30";
     }
 
     private async Task UdpReceiveLoopAsync(CancellationToken ct)

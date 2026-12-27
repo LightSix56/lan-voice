@@ -9,6 +9,7 @@ using System.Windows.Threading;
 using LanVoice.App.Audio;
 using LanVoice.App.Sharing;
 using LanVoice.App.ViewModels;
+using LanVoice.Core.Protocol;
 
 namespace LanVoice.App.Views;
 
@@ -47,8 +48,12 @@ public partial class StreamHubWindow : Window
         VolumeSlider.Value = vm.StreamVolumePercent;
         _audio.Volume = (float)(vm.StreamVolumePercent / 100.0);
         UpdateAudioUi();
+        SyncDrawUi();
 
-        Stage.MouseLeftButtonDown += (_, e) => { if (e.ClickCount == 2) ToggleFullScreen(); };
+        AnnotationCanvas.StrokeSegmentProduced += OnLocalStrokeSegment;
+        AnnotationCanvas.VideoDoubleClicked += ToggleFullScreen;
+        _vm.StreamAnnotationReceived += OnStreamAnnotationReceived;
+        _vm.PropertyChanged += OnVmPropertyChanged;
         KeyDown += OnKeyDown;
         Loaded += (_, _) => SwitchTo(peerId);
     }
@@ -85,6 +90,8 @@ public partial class StreamHubWindow : Window
         string nick = _vm.Participants.FirstOrDefault(p => p.PeerId == peerId)?.Nickname ?? $"#{peerId}";
         Title = $"Трансляция: {nick} — LanVoice";
         Picture.Source = null;
+        AnnotationCanvas.VideoSource = null;
+        AnnotationCanvas.Clear();
         _h264Bitmap = null;
         lock (_frameLock)
         {
@@ -358,14 +365,17 @@ public partial class StreamHubWindow : Window
 
         bool first = Picture.Source == null;
         if (!ReferenceEquals(Picture.Source, shownSource))
+        {
             Picture.Source = shownSource;
+            AnnotationCanvas.VideoSource = shownSource;
+        }
         Overlay.Visibility = Visibility.Collapsed;
         _framesThisSecond++;
 
         if (first || _fpsClock.ElapsedMilliseconds >= 1000)
         {
             string nick = _vm.Participants.FirstOrDefault(p => p.PeerId == CurrentPeerId)?.Nickname ?? "";
-            Stats.Text = $"{nick} · {shownSource.PixelWidth}×{shownSource.PixelHeight} · {_framesThisSecond} кадр/с · двойной клик / F11 — полный экран";
+            Stats.Text = $"{nick} · {shownSource.PixelWidth}×{shownSource.PixelHeight} · {_framesThisSecond} кадр/с · ЛКМ — рисовать подсказку · F11 — полный экран";
             _framesThisSecond = 0;
             _fpsClock.Restart();
         }
@@ -384,6 +394,52 @@ public partial class StreamHubWindow : Window
     }
 
     private void FullScreen_Click(object sender, RoutedEventArgs e) => ToggleFullScreen();
+
+    private void DrawMode_Click(object sender, RoutedEventArgs e)
+    {
+        _vm.IsDrawModeActive = !_vm.IsDrawModeActive;
+        SyncDrawUi();
+    }
+
+    private void DrawColor_Click(object sender, RoutedEventArgs e)
+    {
+        _vm.CycleAnnotationColor();
+        SyncDrawUi();
+    }
+
+    private void SyncDrawUi()
+    {
+        AnnotationCanvas.StrokeColorHex = _vm.AnnotationColorHex;
+        AnnotationCanvas.DrawOnClickOnlyMode = _vm.IsDrawModeActive;
+        DrawModeButton.Background = _vm.IsDrawModeActive
+            ? new SolidColorBrush(Color.FromRgb(0x3B, 0x82, 0xF6))
+            : new SolidColorBrush(Color.FromRgb(0x2A, 0x30, 0x3D));
+        try
+        {
+            if (ColorConverter.ConvertFromString(_vm.AnnotationColorHex) is Color c)
+                DrawColorDot.Fill = new SolidColorBrush(c);
+        }
+        catch { }
+    }
+
+    private void OnVmPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(MainViewModel.AnnotationColorHex) or nameof(MainViewModel.IsDrawModeActive))
+            SyncDrawUi();
+    }
+
+    private void OnLocalStrokeSegment(float[] points, string colorHex)
+    {
+        if (CurrentPeerId != 0)
+            _vm.SendStreamAnnotation(CurrentPeerId, colorHex, points);
+    }
+
+    private void OnStreamAnnotationReceived(StreamAnnotationPacket pkt)
+    {
+        if (Volatile.Read(ref _closed) != 0 || pkt.StreamPeerId != CurrentPeerId)
+            return;
+        AnnotationCanvas.AddRemoteStroke(pkt.Points, pkt.ColorHex, pkt.FromNickname);
+    }
 
     private void Mute_Click(object sender, RoutedEventArgs e)
     {
@@ -484,6 +540,9 @@ public partial class StreamHubWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         Volatile.Write(ref _closed, 1);
+        _vm.StreamAnnotationReceived -= OnStreamAnnotationReceived;
+        _vm.PropertyChanged -= OnVmPropertyChanged;
+        AnnotationCanvas.Clear();
         Interlocked.Increment(ref _generation);
         _watchCts?.Cancel();
         lock (_frameLock)

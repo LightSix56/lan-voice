@@ -933,20 +933,29 @@
                     <!-- Развёрнутый стрим на весь верхний блок (Visibility на внешнем Grid, DataContext на внутреннем!) -->
                     <Grid Visibility="{Binding IsStreamFocused, Converter={StaticResource BoolToVis}}">
                         <Grid DataContext="{Binding FocusedStream}" Background="#07090E">
-                            <Border Background="Transparent" Cursor="Hand" MouseLeftButtonDown="FocusedStream_Click"
-                                    ToolTip="Нажмите, чтобы свернуть стрим обратно в сетку">
-                                <Grid>
-                                    <Image Source="{Binding FrameSource}" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
-                                    <TextBlock Text="{Binding OverlayText}" Foreground="#9CA3AF" FontSize="14" TextWrapping="Wrap"
-                                               HorizontalAlignment="Center" VerticalAlignment="Center" TextAlignment="Center" Margin="16"
-                                               Visibility="{Binding ShowOverlay, Converter={StaticResource BoolToVis}}"/>
-                                </Grid>
-                            </Border>
+                            <Grid Background="Transparent" ToolTip="Зажмите ЛКМ и ведите, чтобы нарисовать подсказку (исчезает через 2 с). Обычный клик сворачивает стрим">
+                                <Image Source="{Binding FrameSource}" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
+                                <controls:StreamAnnotationCanvas x:Name="FocusedAnnotationCanvas"
+                                                                 VideoSource="{Binding FrameSource}"
+                                                                 IsDrawingEnabled="True"
+                                                                 ShowAuthorLabels="True"
+                                                                 StrokeColorHex="{Binding DataContext.AnnotationColorHex, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                                 DrawOnClickOnlyMode="{Binding DataContext.IsDrawModeActive, RelativeSource={RelativeSource AncestorType=Window}}"/>
+                                <TextBlock Text="{Binding OverlayText}" Foreground="#9CA3AF" FontSize="14" TextWrapping="Wrap" IsHitTestVisible="False"
+                                           HorizontalAlignment="Center" VerticalAlignment="Center" TextAlignment="Center" Margin="16"
+                                           Visibility="{Binding ShowOverlay, Converter={StaticResource BoolToVis}}"/>
+                            </Grid>
 
                             <!-- Панель управления развёрнутым стримом -->
                             <Border VerticalAlignment="Bottom" Background="#CC0B0F17" Padding="10,5">
                                 <DockPanel>
                                     <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Button x:Name="FocusedDrawModeButton" Content="✏️" Style="{StaticResource IconButton}" Background="#263044"
+                                                Click="FocusedDrawMode_Click" ToolTip="Режим рисования (клик = точка, перетаскивание = линия, исчезают через 2 с)" Margin="0,0,4,0"/>
+                                        <Button x:Name="FocusedDrawColorButton" Style="{StaticResource IconButton}" Background="#263044" Padding="6,4"
+                                                Click="FocusedDrawColor_Click" ToolTip="Сменить цвет линии" Margin="0,0,8,0">
+                                            <Ellipse x:Name="FocusedDrawColorDot" Width="11" Height="11" Fill="#FF3B30" Stroke="#E5E7EB" StrokeThickness="1.2"/>
+                                        </Button>
                                         <Button Content="{Binding MuteIcon}" Style="{StaticResource IconButton}" Background="#263044"
                                                 Click="InlineStreamMute_Click" ToolTip="{Binding MuteTooltip}" Margin="0,0,6,0"/>
                                         <Slider Minimum="0" Maximum="200" Value="{Binding VolumePercent}" Width="80" VerticalAlignment="Center"

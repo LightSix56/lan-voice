@@ -240,6 +240,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private readonly WasapiAudioEngine _audioEngine;
     private readonly SemaphoreSlim _roomLock = new(1, 1);
     private readonly List<StreamHubWindow> _hubs = [];
+    private StreamAnnotationOverlayWindow? _shareAnnotationOverlay;
+    private string _annotationColorHex = "#FF3B30";
+    private bool _isDrawModeActive;
     private readonly HashSet<ushort> _knownPeers = [];
     private bool _participantsPrimed;
     private RoomServer? _roomServer;
@@ -359,6 +362,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         _voiceClient.PeerTyping += (id, nick) => _dispatcher.BeginInvoke(() => Chat.OnPeerTyping(id, nick));
         _voiceClient.MusicStateReceived += state => _dispatcher.BeginInvoke(() => ApplyMusicState(state));
         _voiceClient.SoundboardPlayed += clip => _dispatcher.BeginInvoke(() => OnRemoteSoundboardPlayed(clip));
+        _voiceClient.StreamAnnotationReceived += pkt => _dispatcher.BeginInvoke(() => OnStreamAnnotationReceived(pkt));
         _voiceClient.Disconnected += reason => _ = _dispatcher.InvokeAsync(async () => await HandleUnexpectedDisconnectAsync(reason));
 
         _audioEngine = new WasapiAudioEngine(
@@ -426,6 +430,68 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public event Action<bool>? OverlayToggled;
     public VoiceClient Client => _voiceClient;
     public IReadOnlyList<StreamHubWindow> StreamWindows => _hubs;
+
+    /// <summary>Fires on the UI thread when another peer draws an ephemeral annotation over a stream.</summary>
+    public event Action<StreamAnnotationPacket>? StreamAnnotationReceived;
+
+    public string AnnotationColorHex
+    {
+        get => _annotationColorHex;
+        set
+        {
+            if (_annotationColorHex != value && !string.IsNullOrWhiteSpace(value))
+            {
+                _annotationColorHex = value;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    public bool IsDrawModeActive
+    {
+        get => _isDrawModeActive;
+        set
+        {
+            if (_isDrawModeActive != value)
+            {
+                _isDrawModeActive = value;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    public void CycleAnnotationColor()
+    {
+        var palette = Controls.StreamAnnotationCanvas.Palette;
+        int idx = -1;
+        for (int i = 0; i < palette.Count; i++)
+        {
+            if (string.Equals(palette[i].Hex, _annotationColorHex, StringComparison.OrdinalIgnoreCase))
+            {
+                idx = i;
+                break;
+            }
+        }
+        AnnotationColorHex = palette[(idx + 1) % palette.Count].Hex;
+    }
+
+    public void SendStreamAnnotation(ushort streamPeerId, string colorHex, float[] points)
+    {
+        if (!IsInRoom || streamPeerId == 0 || points is not { Length: >= 2 })
+            return;
+        _ = _voiceClient.SendStreamAnnotationAsync(streamPeerId, colorHex, points);
+    }
+
+    private void OnStreamAnnotationReceived(StreamAnnotationPacket pkt)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            return;
+
+        if (_shareController != null && pkt.StreamPeerId == _voiceClient.LocalPeerId && _shareAnnotationOverlay != null)
+            _shareAnnotationOverlay.AddStroke(pkt.Points, pkt.ColorHex, pkt.FromNickname);
+
+        StreamAnnotationReceived?.Invoke(pkt);
+    }
     public string? OutputDeviceId => _selectedOutputDevice?.Id;
 
     // ---------------- Basic properties ----------------
@@ -1815,6 +1881,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
             _activeShareIntent = (target, preset, shareAudio);
             _shareController = controller;
+            CloseShareAnnotationOverlay();
+            _shareAnnotationOverlay = new StreamAnnotationOverlayWindow(target);
             controller.Start();
             NotifyShareChanged();
             StatusMessage = $"Идёт трансляция: {target.DisplayName}";
@@ -1924,6 +1992,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
         var controller = _shareController;
         var audio = _shareAudio;
+        if (_dispatcher.CheckAccess())
+            CloseShareAnnotationOverlay();
+        else
+            _ = _dispatcher.BeginInvoke(CloseShareAnnotationOverlay);
+
         if (controller == null && audio == null)
             return;
 
@@ -1945,6 +2018,16 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         OnPropertyChanged(nameof(IsSharing));
         OnPropertyChanged(nameof(IsNotSharing));
         OnPropertyChanged(nameof(ShareButtonText));
+    }
+
+    private void CloseShareAnnotationOverlay()
+    {
+        var overlay = _shareAnnotationOverlay;
+        _shareAnnotationOverlay = null;
+        if (overlay == null)
+            return;
+        try { overlay.Close(); }
+        catch { }
     }
 
     private InlineStreamViewItem? _focusedStream;

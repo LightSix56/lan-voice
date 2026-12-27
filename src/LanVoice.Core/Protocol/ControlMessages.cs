@@ -56,7 +56,10 @@ public enum ControlMessageType
     ChannelDelete,
     ChannelJoin,
     ChannelMovePeer,
-    ChannelsUpdated
+    ChannelsUpdated,
+
+    // Ephemeral drawing annotations over live streams
+    StreamAnnotation
 }
 
 public enum DataPurpose
@@ -127,6 +130,13 @@ public sealed record SoundboardClipPacket(
     string AudioBase64,
     string Format);
 
+public sealed record StreamAnnotationPacket(
+    ushort StreamPeerId,
+    ushort FromPeerId,
+    string FromNickname,
+    string ColorHex,
+    float[] Points);
+
 public sealed record ControlMessage(
     ControlMessageType Type,
     int? ProtocolVersion = null,
@@ -164,7 +174,8 @@ public sealed record ControlMessage(
     SoundboardClipPacket? Soundboard = null,
     int? ChannelId = null,
     string? ChannelName = null,
-    List<VoiceChannelInfo>? Channels = null)
+    List<VoiceChannelInfo>? Channels = null,
+    StreamAnnotationPacket? StreamAnnotation = null)
 {
     public static ControlMessage CreateJoinRequest(string nickname, string? avatarBase64 = null) =>
         new(ControlMessageType.JoinRequest, ProtocolVersion: AudioConstants.ProtocolVersion, Nickname: nickname, AvatarBase64: avatarBase64);
@@ -291,6 +302,9 @@ public sealed record ControlMessage(
 
     public static ControlMessage CreateChannelsUpdated(List<VoiceChannelInfo> channels, List<PeerInfo> peers) =>
         new(ControlMessageType.ChannelsUpdated, Channels: channels, Peers: peers);
+
+    public static ControlMessage CreateStreamAnnotation(StreamAnnotationPacket annotation) =>
+        new(ControlMessageType.StreamAnnotation, StreamAnnotation: annotation);
 }
 
 public static class ControlFraming
