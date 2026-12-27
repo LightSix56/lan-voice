@@ -11,17 +11,28 @@ public enum JitterPopStatus
 public readonly record struct JitterFramePop(
     JitterPopStatus Status,
     byte[]? Payload,
-    byte[]? NextPayloadForFec);
+    byte[]? NextPayloadForFec,
+    byte[]? DriftTrimmedPayload = null);
 
 public sealed class JitterBuffer
 {
+    private sealed class SerialUIntComparer : IComparer<uint>
+    {
+        public static readonly SerialUIntComparer Instance = new();
+        public int Compare(uint x, uint y) => x == y ? 0 : (unchecked((int)(x - y)) < 0 ? -1 : 1);
+    }
+
+    private static bool SeqBefore(uint a, uint b) => a != b && unchecked((int)(a - b)) < 0;
+    private static bool SeqAfter(uint a, uint b) => a != b && unchecked((int)(a - b)) > 0;
+    private static uint SeqDistance(uint newer, uint older) => unchecked(newer - older);
+
     private const int DefaultMaxTargetFrames = 6;
 
     private readonly int _prebufferFrames;
     private readonly int _maxFrames;
     private readonly int _resetMissingFrames;
     private readonly bool _adaptive;
-    private readonly SortedDictionary<uint, byte[]> _frames = new();
+    private readonly SortedDictionary<uint, byte[]> _frames = new(SerialUIntComparer.Instance);
     private readonly object _sync = new();
 
     private bool _started;
@@ -62,9 +73,9 @@ public sealed class JitterBuffer
 
         lock (_sync)
         {
-            if (_started && sequence < _nextSeq)
+            if (_started && SeqBefore(sequence, _nextSeq))
             {
-                if (_adaptive && _nextSeq - sequence <= 12)
+                if (_adaptive && SeqDistance(_nextSeq, sequence) <= 12)
                 {
                     _targetFrames = Math.Min(Math.Min(DefaultMaxTargetFrames, _maxFrames - 2), _targetFrames + 1);
                     _stablePops = 0;
@@ -78,8 +89,8 @@ public sealed class JitterBuffer
             {
                 uint oldest = _frames.Keys.First();
                 _frames.Remove(oldest);
-                if (_started && oldest >= _nextSeq)
-                    _nextSeq = oldest + 1;
+                if (_started && !SeqBefore(oldest, _nextSeq))
+                    _nextSeq = unchecked(oldest + 1);
             }
         }
     }
@@ -91,7 +102,7 @@ public sealed class JitterBuffer
             if (_started && _frames.Count > 0)
             {
                 uint oldest = _frames.Keys.First();
-                if (oldest > _nextSeq && (oldest - _nextSeq) > (uint)_maxFrames)
+                if (SeqAfter(oldest, _nextSeq) && SeqDistance(oldest, _nextSeq) > (uint)_maxFrames)
                 {
                     // New talkspurt jumped ahead after a pause: resynchronize instead of emitting PLC frames.
                     _started = false;
@@ -106,7 +117,7 @@ public sealed class JitterBuffer
                 if (_frames.Count < startTarget)
                 {
                     if (!_adaptive || _frames.Count < _prebufferFrames ||
-                        (_frames.Keys.Last() - _frames.Keys.First() + 1) < (uint)startTarget)
+                        (SeqDistance(_frames.Keys.Last(), _frames.Keys.First()) + 1) < (uint)startTarget)
                         return new JitterFramePop(JitterPopStatus.Buffering, null, null);
                 }
 
@@ -118,8 +129,9 @@ public sealed class JitterBuffer
 
             if (_frames.Remove(_nextSeq, out byte[]? payload))
             {
-                _nextSeq++;
+                _nextSeq = unchecked(_nextSeq + 1);
                 _consecutiveMissing = 0;
+                byte[]? driftTrimmed = null;
 
                 if (_adaptive)
                 {
@@ -128,9 +140,10 @@ public sealed class JitterBuffer
                         _excessPops++;
                         if (_excessPops >= 50)
                         {
-                            // Compensate for slight sender/receiver clock drift by trimming one buffered frame.
-                            _frames.Remove(_nextSeq);
-                            _nextSeq++;
+                            // Compensate for slight sender/receiver clock drift while returning the skipped
+                            // Opus packet so the decoder can advance its state and crossfade click-free.
+                            if (_frames.Remove(_nextSeq, out driftTrimmed))
+                                _nextSeq = unchecked(_nextSeq + 1);
                             _excessPops = 0;
                         }
                     }
@@ -147,7 +160,7 @@ public sealed class JitterBuffer
                     }
                 }
 
-                return new JitterFramePop(JitterPopStatus.Frame, payload, null);
+                return new JitterFramePop(JitterPopStatus.Frame, payload, null, driftTrimmed);
             }
 
             // Check if talkspurt ended and a much newer frame arrived
@@ -171,10 +184,10 @@ public sealed class JitterBuffer
             }
 
             uint seqToCheck = _nextSeq;
-            _nextSeq++;
+            _nextSeq = unchecked(_nextSeq + 1);
             _consecutiveMissing++;
 
-            if (_frames.TryGetValue(seqToCheck + 1, out byte[]? nextPayload))
+            if (_frames.TryGetValue(unchecked(seqToCheck + 1), out byte[]? nextPayload))
                 return new JitterFramePop(JitterPopStatus.MissingWithFec, null, nextPayload);
 
             return new JitterFramePop(JitterPopStatus.Missing, null, null);

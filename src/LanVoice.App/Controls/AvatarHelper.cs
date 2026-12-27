@@ -63,6 +63,9 @@ public static class AvatarHelper
         if (string.IsNullOrWhiteSpace(base64))
             return null;
 
+        if (Cache.Count > 64)
+            Cache.Clear();
+
         return Cache.GetOrAdd(base64, static b64 =>
         {
             try

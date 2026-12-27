@@ -43,9 +43,11 @@ public sealed class GifSearchItem : INotifyPropertyChanged
 /// Searches public Giphy GIFs without requiring an API key, caches animated 200w previews locally,
 /// and downloads the full GIF for E2EE chat upload when clicked.
 /// </summary>
-public sealed partial class GifSearchService : INotifyPropertyChanged
+public sealed partial class GifSearchService : INotifyPropertyChanged, IDisposable
 {
     private const long MaxSendGifBytes = 10L * 1024 * 1024;
+    private const int MaxCachedPreviewFiles = 120;
+    private static readonly TimeSpan MaxCacheAge = TimeSpan.FromDays(2);
     private static readonly HttpClient Http = CreateHttpClient();
     private static readonly string CacheDir = Path.Combine(Path.GetTempPath(), "LanVoice", "gifcache");
     private readonly SemaphoreSlim _previewDownloadSlots = new(4, 4);
@@ -53,6 +55,7 @@ public sealed partial class GifSearchService : INotifyPropertyChanged
     private CancellationTokenSource? _searchCts;
     private string _statusText = "Введите запрос (например: Майнкрафт)";
     private bool _isLoading;
+    private int _disposed;
 
     public GifSearchService(Dispatcher dispatcher)
     {
@@ -126,9 +129,16 @@ public sealed partial class GifSearchService : INotifyPropertyChanged
 
     public async Task SearchAsync(string? query)
     {
-        _searchCts?.Cancel();
+        if (Volatile.Read(ref _disposed) != 0)
+            return;
+
         var cts = new CancellationTokenSource();
-        _searchCts = cts;
+        var prev = Interlocked.Exchange(ref _searchCts, cts);
+        if (prev != null)
+        {
+            try { prev.Cancel(); } catch { }
+            try { prev.Dispose(); } catch { }
+        }
         var ct = cts.Token;
 
         string trimmed = (query ?? string.Empty).Trim();
@@ -142,7 +152,7 @@ public sealed partial class GifSearchService : INotifyPropertyChanged
                 : $"https://giphy.com/search/{Uri.EscapeDataString(trimmed)}";
 
             string html = await Http.GetStringAsync(url, ct).ConfigureAwait(false);
-            var items = ParseGiphyHtml(html, maxResults: 24);
+            var items = ParseGiphyHtml(html, maxResults: 12);
             if (ct.IsCancellationRequested)
                 return;
 
@@ -161,6 +171,7 @@ public sealed partial class GifSearchService : INotifyPropertyChanged
 
             // Download animated 200w previews in parallel with bounded concurrency.
             Directory.CreateDirectory(CacheDir);
+            _ = Task.Run(CleanupOldCacheFiles);
             foreach (var item in items)
             {
                 if (ct.IsCancellationRequested)
@@ -239,11 +250,41 @@ public sealed partial class GifSearchService : INotifyPropertyChanged
             long? len = resp.Content.Headers.ContentLength;
             if (len is null || len <= MaxSendGifBytes)
             {
-                byte[] bytes = await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
-                if (bytes.Length > 0 && bytes.Length <= MaxSendGifBytes)
+                string partPath = outPath + ".part";
+                bool exceeded = false;
+                long totalRead = 0;
+                try
                 {
-                    await File.WriteAllBytesAsync(outPath, bytes, ct).ConfigureAwait(false);
-                    return outPath;
+                    await using var src = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                    await using (var dst = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+                    {
+                        byte[] buf = new byte[81920];
+                        while (true)
+                        {
+                            int n = await src.ReadAsync(buf, ct).ConfigureAwait(false);
+                            if (n == 0)
+                                break;
+                            totalRead += n;
+                            if (totalRead > MaxSendGifBytes)
+                            {
+                                exceeded = true;
+                                break;
+                            }
+                            await dst.WriteAsync(buf.AsMemory(0, n), ct).ConfigureAwait(false);
+                        }
+                    }
+
+                    if (!exceeded && totalRead > 0)
+                    {
+                        File.Move(partPath, outPath, overwrite: true);
+                        return outPath;
+                    }
+                    try { File.Delete(partPath); } catch { }
+                }
+                catch
+                {
+                    try { File.Delete(partPath); } catch { }
+                    throw;
                 }
             }
         }
@@ -261,5 +302,43 @@ public sealed partial class GifSearchService : INotifyPropertyChanged
         byte[] fallbackBytes = await Http.GetByteArrayAsync(item.PreviewUrl, ct).ConfigureAwait(false);
         await File.WriteAllBytesAsync(outPath, fallbackBytes, ct).ConfigureAwait(false);
         return outPath;
+    }
+
+    private static void CleanupOldCacheFiles()
+    {
+        try
+        {
+            if (!Directory.Exists(CacheDir))
+                return;
+            var cutoff = DateTime.UtcNow - MaxCacheAge;
+            var files = new DirectoryInfo(CacheDir)
+                .EnumerateFiles()
+                .OrderByDescending(f => f.LastWriteTimeUtc)
+                .ToList();
+
+            for (int i = 0; i < files.Count; i++)
+            {
+                if (i >= MaxCachedPreviewFiles || files[i].LastWriteTimeUtc < cutoff)
+                {
+                    try { files[i].Delete(); } catch { }
+                }
+            }
+        }
+        catch { }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
+        var cts = Interlocked.Exchange(ref _searchCts, null);
+        if (cts != null)
+        {
+            try { cts.Cancel(); } catch { }
+            try { cts.Dispose(); } catch { }
+        }
+        _previewDownloadSlots.Dispose();
+        CleanupOldCacheFiles();
     }
 }

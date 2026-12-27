@@ -85,6 +85,14 @@ public static class CaptureCatalog
 
     public static bool IsMinimized(IntPtr hwnd) => IsIconic(hwnd);
 
+    public static uint? GetWindowProcessId(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero)
+            return null;
+        GetWindowThreadProcessId(hwnd, out uint pid);
+        return pid != 0 ? pid : null;
+    }
+
     // ---- interop used only here ----
     private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
     private const int GW_OWNER = 4;

@@ -14,6 +14,7 @@ public sealed class ScreenShareController : IAsyncDisposable
     private readonly SharePreset _preset;
     private readonly Action<string> _onError;
     private readonly Thread _thread;
+    private readonly ManualResetEventSlim _stopSignal = new(false);
     private volatile bool _stop;
 
     public ScreenShareController(IScreenShareSession session, CaptureTarget target, SharePreset preset, Action<string> onError)
@@ -55,7 +56,9 @@ public sealed class ScreenShareController : IAsyncDisposable
 
     private bool RunDxgiMonitorLoop(MonitorItem monitor)
     {
-        const int maxRecoverAttempts = 30;
+        const int maxRecoverAttempts = 8;
+        const int maxTotalRecoveryCycles = 3;
+        const long firstKeyframeTimeoutMs = 2500;
 
         DxgiScreenCapturer? dxgi = null;
         H264VideoEncoder? encoder = null;
@@ -66,12 +69,16 @@ public sealed class ScreenShareController : IAsyncDisposable
             if (!TryOpenDxgiSession(currentMonitor, out dxgi, out encoder))
                 return false; // Fall back to GDI / software source
 
-            var interval = TimeSpan.FromMilliseconds(1000.0 / Math.Max(1, _preset.Fps));
+            var baseInterval = TimeSpan.FromMilliseconds(1000.0 / Math.Max(1, _preset.Fps));
+            double adaptiveScale = 1.0;
             var sw = new Stopwatch();
             int keyframeInterval = Math.Max(15, _preset.Fps * 2);
             int framesSinceKey = keyframeInterval;
             bool hasSentKeyframe = false;
             bool dirty = false;
+            int consecutiveEncodeFailures = 0;
+            int totalRecoveryCycles = 0;
+            long firstKeyDeadline = Environment.TickCount64 + firstKeyframeTimeoutMs;
 
             while (!_stop && _session.IsActive)
             {
@@ -112,16 +119,29 @@ public sealed class ScreenShareController : IAsyncDisposable
 
                         // Keep feeding while the async hardware MFT is warming up so static desktops emit an initial keyframe.
                         if (hasSentKeyframe)
+                        {
                             dirty = false;
+                            consecutiveEncodeFailures = 0;
+                            totalRecoveryCycles = 0;
+                        }
                     }
                     catch
                     {
+                        if (++consecutiveEncodeFailures >= 3)
+                            return false; // Fall back to software/GDI capture loop
                         needRecover = true;
                     }
                 }
 
+                // Never spin forever without frames if DXGI Desktop Duplication or hardware D3D11 MFT stalls on startup.
+                if (!hasSentKeyframe && Environment.TickCount64 >= firstKeyDeadline)
+                    return false;
+
                 if (needRecover)
                 {
+                    if (++totalRecoveryCycles > maxTotalRecoveryCycles)
+                        return false; // Fall back to software/GDI capture loop
+
                     // Always dispose encoder (IMFDXGIDeviceManager + D3D11VideoConverter) before dxgi.Device.
                     encoder.Dispose();
                     encoder = null;
@@ -131,8 +151,9 @@ public sealed class ScreenShareController : IAsyncDisposable
                     bool recovered = false;
                     for (int attempt = 0; attempt < maxRecoverAttempts && !_stop && _session.IsActive; attempt++)
                     {
-                        int delayMs = attempt < 5 ? 200 : 500;
-                        Thread.Sleep(delayMs);
+                        int delayMs = attempt < 4 ? 150 : 350;
+                        if (_stopSignal.Wait(delayMs))
+                            break;
                         if (_stop || !_session.IsActive)
                             break;
 
@@ -153,9 +174,15 @@ public sealed class ScreenShareController : IAsyncDisposable
                     continue;
                 }
 
+                if (!needRecover && dxgi.HasFrame && (dirty || !hasSentKeyframe) && dxgi.Texture != null && !_session.IsReadyForVideo)
+                    adaptiveScale = Math.Min(2.0, adaptiveScale + 0.12);
+                else if (adaptiveScale > 1.0)
+                    adaptiveScale = Math.Max(1.0, adaptiveScale - 0.03);
+
+                var interval = TimeSpan.FromMilliseconds(baseInterval.TotalMilliseconds * adaptiveScale);
                 var remaining = interval - sw.Elapsed;
                 if (remaining > TimeSpan.Zero)
-                    Thread.Sleep(remaining);
+                    _stopSignal.Wait(remaining);
             }
 
             return true;
@@ -227,9 +254,11 @@ public sealed class ScreenShareController : IAsyncDisposable
         byte[] latest = [];
         int latestWidth = 0, latestHeight = 0, latestStride = 0;
         bool dirty = false;
-        var interval = TimeSpan.FromMilliseconds(1000.0 / Math.Max(1, _preset.Fps));
+        var baseInterval = TimeSpan.FromMilliseconds(1000.0 / Math.Max(1, _preset.Fps));
+        double adaptiveScale = 1.0;
         var sw = new Stopwatch();
 
+        const long h264FirstKeyframeTimeoutMs = 2500;
         H264VideoEncoder? encoder = null;
         int encSrcW = 0, encSrcH = 0;
         bool h264Supported = true;
@@ -237,6 +266,7 @@ public sealed class ScreenShareController : IAsyncDisposable
         int keyframeInterval = Math.Max(15, _preset.Fps * 2);
         int framesSinceKey = keyframeInterval;
         bool hasSentKeyframe = false;
+        long h264FirstKeyDeadline = 0;
 
         try
         {
@@ -293,6 +323,7 @@ public sealed class ScreenShareController : IAsyncDisposable
                                 encSrcH = latestHeight;
                                 framesSinceKey = keyframeInterval;
                                 hasSentKeyframe = false;
+                                h264FirstKeyDeadline = Environment.TickCount64 + h264FirstKeyframeTimeoutMs;
                             }
 
                             bool forceKey = framesSinceKey >= keyframeInterval || !hasSentKeyframe;
@@ -312,14 +343,22 @@ public sealed class ScreenShareController : IAsyncDisposable
                             }
                             h264Failures = 0;
                             if (hasSentKeyframe)
+                            {
                                 dirty = false;
+                            }
+                            else if (Environment.TickCount64 >= h264FirstKeyDeadline)
+                            {
+                                encoder.Dispose();
+                                encoder = null;
+                                h264Supported = false;
+                            }
                         }
                         catch
                         {
                             encoder?.Dispose();
                             encoder = null;
                             hasSentKeyframe = false;
-                            if (++h264Failures >= 3)
+                            if (++h264Failures >= 3 || (h264FirstKeyDeadline > 0 && Environment.TickCount64 >= h264FirstKeyDeadline))
                                 h264Supported = false;
                         }
                     }
@@ -339,9 +378,15 @@ public sealed class ScreenShareController : IAsyncDisposable
                     }
                 }
 
-                var remaining = interval - sw.Elapsed;
+                if (dirty && latestWidth > 0 && latestHeight > 0 && !_session.IsReadyForVideo)
+                    adaptiveScale = Math.Min(2.0, adaptiveScale + 0.12);
+                else if (adaptiveScale > 1.0)
+                    adaptiveScale = Math.Max(1.0, adaptiveScale - 0.03);
+
+                var swInterval = TimeSpan.FromMilliseconds(baseInterval.TotalMilliseconds * adaptiveScale);
+                var remaining = swInterval - sw.Elapsed;
                 if (remaining > TimeSpan.Zero)
-                    Thread.Sleep(remaining);
+                    _stopSignal.Wait(remaining);
             }
         }
         finally
@@ -365,8 +410,10 @@ public sealed class ScreenShareController : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         _stop = true;
+        _stopSignal.Set();
         await _session.DisposeAsync().ConfigureAwait(false);
         if (_thread.IsAlive && Thread.CurrentThread != _thread)
             await Task.Run(() => _thread.Join(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
+        _stopSignal.Dispose();
     }
 }

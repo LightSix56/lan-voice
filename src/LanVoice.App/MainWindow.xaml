@@ -126,6 +126,8 @@
             </MenuItem>
             <MenuItem Header="✏ Изменить" Command="{Binding EditCommand}"
                       Visibility="{Binding CanEdit, Converter={StaticResource BoolToVis}}"/>
+            <MenuItem Header="{Binding PinMenuText}" Command="{Binding PinCommand}"
+                      Visibility="{Binding CanPin, Converter={StaticResource BoolToVis}}"/>
             <MenuItem Header="📋 Копировать текст" Command="{Binding CopyCommand}"/>
             <MenuItem Header="⭐ Сохранить в мои стикеры" Command="{Binding SaveStickerCommand}"
                       Visibility="{Binding IsImage, Converter={StaticResource BoolToVis}}"/>
@@ -138,8 +140,9 @@
 
         <!-- Карточка участника в стиле Discord (верхняя сетка) -->
         <DataTemplate x:Key="ParticipantTileTemplate">
-            <Border x:Name="Card" Width="174" Height="128" Background="#1D2330" BorderThickness="2" CornerRadius="10"
-                    Padding="8,8,8,6" Margin="0,0,8,8">
+            <Border x:Name="Card" Width="174" Height="148" Background="#1D2330" BorderThickness="2" CornerRadius="10"
+                    Padding="8,7,8,6" Margin="0,0,8,8"
+                    PreviewMouseLeftButtonDown="ParticipantDrag_MouseDown" MouseMove="ParticipantDrag_MouseMove">
                 <Border.Style>
                     <Style TargetType="Border">
                         <Setter Property="BorderBrush" Value="#293244"/>
@@ -151,16 +154,18 @@
                     </Style>
                 </Border.Style>
                 <Border.ContextMenu>
-                    <ContextMenu>
+                    <ContextMenu Opened="ParticipantContextMenu_Opened">
                         <MenuItem Header="🔇 Заглушить для себя / вернуть" Click="ParticipantLocalMute_Click"
                                   Visibility="{Binding CanAdjustVolume, Converter={StaticResource BoolToVis}}"/>
                         <MenuItem Header="📺 Смотреть трансляцию" Click="WatchStream_Click"
                                   Visibility="{Binding CanWatch, Converter={StaticResource BoolToVis}}"/>
+                        <MenuItem x:Name="MoveToChannelMenu" Header="🔀 Переместить в канал"/>
                     </ContextMenu>
                 </Border.ContextMenu>
                 <Grid>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
@@ -169,7 +174,11 @@
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top" Panel.ZIndex="2">
                         <Border Background="#DC2626" CornerRadius="4" Padding="5,1" Margin="0,0,3,0"
                                 Visibility="{Binding IsStreaming, Converter={StaticResource BoolToVis}}">
-                            <TextBlock Text="В ЭФИРЕ" FontSize="9" FontWeight="Bold" Foreground="White"/>
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="В ЭФИРЕ" FontSize="9" FontWeight="Bold" Foreground="White"/>
+                                <TextBlock Text="{Binding ViewersText}" FontSize="9" Foreground="#FEE2E2" Margin="4,0,0,0"
+                                           FontFamily="Segoe UI Emoji, Segoe UI"/>
+                            </StackPanel>
                         </Border>
                         <TextBlock Text="🔇" Foreground="#EF4444" FontSize="12" FontFamily="Segoe UI Emoji"
                                    Visibility="{Binding IsMuted, Converter={StaticResource BoolToVis}}" ToolTip="Микрофон выключен"/>
@@ -178,9 +187,9 @@
                     </StackPanel>
 
                     <!-- Круглый аватар по центру -->
-                    <Grid Grid.Row="0" Width="50" Height="50" HorizontalAlignment="Center" VerticalAlignment="Center">
+                    <Grid Grid.Row="0" Width="46" Height="46" HorizontalAlignment="Center" VerticalAlignment="Center">
                         <Ellipse Fill="{Binding AvatarBrush}"/>
-                        <TextBlock Text="{Binding Initials}" Foreground="#111214" FontWeight="Bold" FontSize="18"
+                        <TextBlock Text="{Binding Initials}" Foreground="#111214" FontWeight="Bold" FontSize="17"
                                    HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         <Ellipse Visibility="{Binding HasAvatarImage, Converter={StaticResource BoolToVis}}">
                             <Ellipse.Fill>
@@ -202,48 +211,35 @@
                     </Grid>
 
                     <!-- Ник -->
-                    <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,4,0,2">
+                    <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,3,0,2">
                         <TextBlock Text="{Binding Nickname}" FontWeight="SemiBold" FontSize="12" TextTrimming="CharacterEllipsis" MaxWidth="126"/>
                         <TextBlock Text="{Binding RoleLabel}" Foreground="#9CA3AF" FontSize="11" Margin="4,0,0,0" FontFamily="Segoe UI Emoji, Segoe UI"/>
                     </StackPanel>
 
-                    <!-- Кнопка «Смотреть» или громкость -->
-                    <Grid Grid.Row="2" Height="22">
-                        <Button Content="📺 Смотреть" Style="{StaticResource SmallButton}" Background="#7C3AED"
-                                Margin="0" Padding="8,2" HorizontalAlignment="Stretch" Click="WatchStream_Click"
-                                FontFamily="Segoe UI Emoji, Segoe UI"
-                                Visibility="{Binding CanWatch, Converter={StaticResource BoolToVis}}"/>
-                        <Grid>
-                            <Grid.Style>
-                                <Style TargetType="Grid">
-                                    <Setter Property="Visibility" Value="Visible"/>
-                                    <Style.Triggers>
-                                        <DataTrigger Binding="{Binding CanAdjustVolume}" Value="False">
-                                            <Setter Property="Visibility" Value="Collapsed"/>
-                                        </DataTrigger>
-                                        <DataTrigger Binding="{Binding CanWatch}" Value="True">
-                                            <Setter Property="Visibility" Value="Collapsed"/>
-                                        </DataTrigger>
-                                    </Style.Triggers>
-                                </Style>
-                            </Grid.Style>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="38"/>
-                            </Grid.ColumnDefinitions>
-                            <Slider Minimum="0" Maximum="1000" Value="{Binding VolumePercent}" VerticalAlignment="Center"
-                                    ToolTip="Громкость участника для вас"/>
-                            <TextBlock Grid.Column="1" Text="{Binding VolumeLabel}" FontSize="10" Foreground="#9CA3AF"
-                                       HorizontalAlignment="Right" VerticalAlignment="Center"/>
-                        </Grid>
+                    <!-- Ползунок громкости (всегда доступен для других участников, даже во время трансляции) -->
+                    <Grid Grid.Row="2" Height="22" Visibility="{Binding CanAdjustVolume, Converter={StaticResource BoolToVis}}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="38"/>
+                        </Grid.ColumnDefinitions>
+                        <Slider Minimum="0" Maximum="1000" Value="{Binding VolumePercent}" VerticalAlignment="Center"
+                                ToolTip="Громкость участника для вас"/>
+                        <TextBlock Grid.Column="1" Text="{Binding VolumeLabel}" FontSize="10" Foreground="#9CA3AF"
+                                   HorizontalAlignment="Right" VerticalAlignment="Center"/>
                     </Grid>
+
+                    <!-- Кнопка «Смотреть» (отдельная строка, не перекрывает громкость) -->
+                    <Button Grid.Row="3" Content="📺 Смотреть" Style="{StaticResource SmallButton}" Background="#7C3AED"
+                            Margin="0,3,0,0" Padding="8,2" Height="22" HorizontalAlignment="Stretch" Click="WatchStream_Click"
+                            FontFamily="Segoe UI Emoji, Segoe UI"
+                            Visibility="{Binding CanWatch, Converter={StaticResource BoolToVis}}"/>
                 </Grid>
             </Border>
         </DataTemplate>
 
         <!-- Компактный блок стрима в сетке участников (без аватарки, с мутом и кликом для разворачивания) -->
         <DataTemplate x:Key="InlineStreamTileTemplate">
-            <Border Width="244" Height="128" Background="#090C12" BorderBrush="#7C3AED" BorderThickness="2"
+            <Border Width="244" Height="148" Background="#090C12" BorderBrush="#7C3AED" BorderThickness="2"
                     CornerRadius="10" Margin="0,0,8,8" ClipToBounds="True">
                 <Grid>
                     <!-- Видео стрима: клик разворачивает на весь верхний блок -->
@@ -263,6 +259,8 @@
                             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
                                 <Button Content="{Binding MuteIcon}" Style="{StaticResource IconButton}" Background="#263044"
                                         Padding="5,1" FontSize="11" Click="InlineStreamMute_Click" ToolTip="{Binding MuteTooltip}"/>
+                                <Button Content="⛶" Style="{StaticResource IconButton}" Background="#263044"
+                                        Padding="5,1" FontSize="11" Click="InlineStreamPopOut_Click" ToolTip="Открыть в отдельном окне"/>
                                 <Button Content="✕" Style="{StaticResource IconButton}" Background="#3A1D24"
                                         Padding="5,1" FontSize="11" Click="InlineStreamClose_Click" ToolTip="Закрыть стрим"/>
                             </StackPanel>
@@ -302,10 +300,32 @@
                         <Button DockPanel.Dock="Right" Content="◀" Style="{StaticResource IconButton}" Background="#252C3B"
                                 Click="ToggleSidebar_Click" ToolTip="Свернуть левую панель" Margin="6,0,0,0" Padding="7,2" FontSize="11"/>
                         <Border DockPanel.Dock="Right" Background="#162920" BorderBrush="#22C55E" BorderThickness="1" CornerRadius="10" Padding="7,2" VerticalAlignment="Center">
-                            <TextBlock Text="🔒 E2EE" FontSize="10" FontWeight="SemiBold" Foreground="#4ADE80" FontFamily="Segoe UI Emoji, Segoe UI"/>
+                            <TextBlock Text="🔒 AES-256" FontSize="10" FontWeight="SemiBold" Foreground="#4ADE80" FontFamily="Segoe UI Emoji, Segoe UI"/>
                         </Border>
-                        <TextBlock Text="🎧 LanVoice" FontSize="14" FontWeight="Bold" Foreground="#F8FAFC" VerticalAlignment="Center" FontFamily="Segoe UI Emoji, Segoe UI"/>
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock Text="🎧 LanVoice" FontSize="14" FontWeight="Bold" Foreground="#F8FAFC" VerticalAlignment="Center" FontFamily="Segoe UI Emoji, Segoe UI"/>
+                            <TextBlock Text="{Binding CurrentVersionText}" FontSize="10" Foreground="#64748B" VerticalAlignment="Bottom" Margin="5,0,0,1"/>
+                        </StackPanel>
                     </DockPanel>
+
+                    <!-- Баннер доступного обновления -->
+                    <Border Background="#13253A" BorderBrush="#3B82F6" BorderThickness="1" CornerRadius="8" Padding="8,6" Margin="0,0,0,10"
+                            Visibility="{Binding HasAvailableUpdate, Converter={StaticResource BoolToVis}}">
+                        <StackPanel>
+                            <DockPanel>
+                                <Button DockPanel.Dock="Right" Content="✕" Style="{StaticResource IconButton}" Background="Transparent"
+                                        Padding="4,0" FontSize="11" Click="DismissUpdate_Click" IsEnabled="{Binding CanInstallUpdate}" ToolTip="Скрыть"/>
+                                <TextBlock Text="{Binding UpdateBannerText}" Foreground="#93C5FD" FontSize="11" FontWeight="SemiBold"
+                                           VerticalAlignment="Center" TextWrapping="Wrap" FontFamily="Segoe UI Emoji, Segoe UI"/>
+                            </DockPanel>
+                            <ProgressBar Minimum="0" Maximum="100" Value="{Binding UpdateProgressPercent, Mode=OneWay}" Height="5"
+                                         Background="#0F172A" Foreground="#3B82F6" BorderThickness="0" Margin="0,5,0,0"
+                                         Visibility="{Binding IsDownloadingUpdate, Converter={StaticResource BoolToVis}}"/>
+                            <Button Content="⬇ Скачать и обновить" Style="{StaticResource SmallButton}" Background="#2563EB"
+                                    Margin="0,6,0,0" HorizontalAlignment="Stretch" Click="InstallUpdate_Click"
+                                    IsEnabled="{Binding CanInstallUpdate}" FontFamily="Segoe UI Emoji, Segoe UI"/>
+                        </StackPanel>
+                    </Border>
 
                     <Grid Margin="0,0,0,8">
                         <Grid.ColumnDefinitions>
@@ -498,6 +518,123 @@
                             <Button Grid.Column="1" Content="Отключиться" Background="#DC2626" Click="LeaveRoom_Click" IsEnabled="{Binding IsNotBusy}"/>
                         </Grid>
 
+                        <!-- Голосовые каналы (в стиле Discord + Drag & Drop участников) -->
+                        <Border Background="#1B2230" BorderBrush="#263147" BorderThickness="1" CornerRadius="6" Padding="8" Margin="0,10,0,0">
+                            <StackPanel>
+                                <TextBlock Text="🔊 Голосовые каналы" Foreground="#94A3B8" FontSize="11" FontWeight="SemiBold"
+                                           Margin="0,0,0,5" FontFamily="Segoe UI Emoji, Segoe UI"/>
+
+                                <ItemsControl ItemsSource="{Binding VoiceChannels}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Border CornerRadius="6" Padding="6,5" Margin="0,0,0,4" BorderThickness="1"
+                                                    AllowDrop="True" DragEnter="Channel_DragEnter" DragLeave="Channel_DragLeave"
+                                                    DragOver="Channel_DragOver" Drop="Channel_Drop">
+                                                <Border.Style>
+                                                    <Style TargetType="Border">
+                                                        <Setter Property="Background" Value="#141923"/>
+                                                        <Setter Property="BorderBrush" Value="#242C3B"/>
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding IsCurrentChannel}" Value="True">
+                                                                <Setter Property="Background" Value="#142720"/>
+                                                                <Setter Property="BorderBrush" Value="#22C55E"/>
+                                                            </DataTrigger>
+                                                            <DataTrigger Binding="{Binding IsDropTarget}" Value="True">
+                                                                <Setter Property="Background" Value="#1A2C4A"/>
+                                                                <Setter Property="BorderBrush" Value="#3B82F6"/>
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </Border.Style>
+                                                <Border.ContextMenu>
+                                                    <ContextMenu>
+                                                        <MenuItem Header="🔊 Войти в канал" Click="ChannelJoinMenu_Click"/>
+                                                        <MenuItem Header="✏ Переименовать канал…" Click="ChannelRename_Click"
+                                                                  Visibility="{Binding CanRename, Converter={StaticResource BoolToVis}}"/>
+                                                        <MenuItem Header="🗑 Удалить канал" Click="ChannelDelete_Click" Foreground="#F87171"
+                                                                  Visibility="{Binding CanDelete, Converter={StaticResource BoolToVis}}"/>
+                                                    </ContextMenu>
+                                                </Border.ContextMenu>
+                                                <StackPanel>
+                                                    <DockPanel Cursor="Hand" Background="Transparent" MouseLeftButtonDown="ChannelHeader_Click"
+                                                               ToolTip="Кликните, чтобы войти · перетащите участника сюда · ПКМ — переименовать/удалить">
+                                                        <TextBlock DockPanel.Dock="Right" Text="{Binding MemberCountText}" Foreground="#64748B"
+                                                                   FontSize="10" VerticalAlignment="Center" Margin="4,0,0,0"/>
+                                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                            <TextBlock Text="🔊 " Foreground="#94A3B8" FontSize="11" FontFamily="Segoe UI Emoji"/>
+                                                            <TextBlock Text="{Binding Name}" Foreground="#F1F5F9" FontSize="12" FontWeight="SemiBold"
+                                                                       TextTrimming="CharacterEllipsis" MaxWidth="190"/>
+                                                        </StackPanel>
+                                                    </DockPanel>
+
+                                                    <!-- Участники в этом канале (можно перетаскивать мышкой!) -->
+                                                    <ItemsControl ItemsSource="{Binding Members}" Margin="14,3,0,0">
+                                                        <ItemsControl.ItemTemplate>
+                                                            <DataTemplate>
+                                                                <Border Background="Transparent" CornerRadius="4" Padding="3,2" Margin="0,1,0,0"
+                                                                        Cursor="Hand"
+                                                                        PreviewMouseLeftButtonDown="ParticipantDrag_MouseDown"
+                                                                        MouseMove="ParticipantDrag_MouseMove"
+                                                                        ToolTip="Перетащите на другой канал · ПКМ — переместить">
+                                                                    <Border.ContextMenu>
+                                                                        <ContextMenu Opened="ParticipantContextMenu_Opened">
+                                                                            <MenuItem x:Name="MoveToChannelMenu" Header="🔀 Переместить в канал"/>
+                                                                        </ContextMenu>
+                                                                    </Border.ContextMenu>
+                                                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                                        <Grid Width="18" Height="18" Margin="0,0,6,0">
+                                                                            <Ellipse Fill="{Binding AvatarBrush}"/>
+                                                                            <TextBlock Text="{Binding Initials}" Foreground="#111214" FontWeight="Bold" FontSize="9"
+                                                                                       HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                                            <Ellipse Visibility="{Binding HasAvatarImage, Converter={StaticResource BoolToVis}}">
+                                                                                <Ellipse.Fill>
+                                                                                    <ImageBrush ImageSource="{Binding AvatarImage}" Stretch="UniformToFill"/>
+                                                                                </Ellipse.Fill>
+                                                                            </Ellipse>
+                                                                            <Ellipse StrokeThickness="1.8" Margin="-1.5">
+                                                                                <Ellipse.Style>
+                                                                                    <Style TargetType="Ellipse">
+                                                                                        <Setter Property="Stroke" Value="Transparent"/>
+                                                                                        <Style.Triggers>
+                                                                                            <DataTrigger Binding="{Binding IsSpeaking}" Value="True">
+                                                                                                <Setter Property="Stroke" Value="#22C55E"/>
+                                                                                            </DataTrigger>
+                                                                                        </Style.Triggers>
+                                                                                    </Style>
+                                                                                </Ellipse.Style>
+                                                                            </Ellipse>
+                                                                        </Grid>
+                                                                        <TextBlock Text="{Binding Nickname}" Foreground="#CBD5E1" FontSize="11"
+                                                                                   TextTrimming="CharacterEllipsis" MaxWidth="150" VerticalAlignment="Center"/>
+                                                                        <TextBlock Text=" 🔇" Foreground="#EF4444" FontSize="10" VerticalAlignment="Center"
+                                                                                   FontFamily="Segoe UI Emoji"
+                                                                                   Visibility="{Binding IsMuted, Converter={StaticResource BoolToVis}}"/>
+                                                                    </StackPanel>
+                                                                </Border>
+                                                            </DataTemplate>
+                                                        </ItemsControl.ItemTemplate>
+                                                    </ItemsControl>
+                                                </StackPanel>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+
+                                <!-- Создать новый канал -->
+                                <Grid Margin="0,4,0,0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="NewChannelBox" Grid.Column="0" Text="{Binding NewChannelNameInput, UpdateSourceTrigger=PropertyChanged}"
+                                             FontSize="11" Padding="7,4" Margin="0,0,4,0" KeyDown="NewChannelBox_KeyDown"
+                                             ToolTip="Название нового голосового канала (можно оставить пустым)"/>
+                                    <Button Grid.Column="1" Content="＋ Канал" Style="{StaticResource SmallButton}" Background="#16A34A"
+                                            Margin="0" Padding="8,4" Click="CreateChannel_Click" ToolTip="Создать новый голосовой канал и перейти в него"/>
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+
                         <!-- Трансляция -->
                         <Border Background="#222733" CornerRadius="6" Padding="8" Margin="0,10,0,0">
                             <StackPanel>
@@ -518,6 +655,9 @@
                                               IsEnabled="{Binding IsNotSharing}" Margin="0"
                                               ToolTip="Передавать звук компьютера (игры, видео). Голоса собеседников не попадут в трансляцию."/>
                                 </Grid>
+                                <CheckBox Content="Только звук выбранного окна (игры)" IsChecked="{Binding ShareWindowAudioOnly}"
+                                          IsEnabled="{Binding CanShareWindowAudioOnly}" FontSize="11" Margin="0,0,0,6"
+                                          ToolTip="Захватывать звук только из выбранного окна/игры (без браузера и уведомлений). Работает при выборе окна."/>
                                 <Button Content="{Binding ShareButtonText}" Click="ToggleShare_Click" IsEnabled="{Binding IsShareEnabled}"
                                         FontFamily="Segoe UI Emoji, Segoe UI">
                                     <Button.Style>
@@ -533,6 +673,99 @@
                                 </Button>
                             </StackPanel>
                         </Border>
+
+                        <!-- Общая музыка в комнате (с личным мутом и громкостью у каждого) -->
+                        <Border Background="#1B2230" BorderBrush="#263147" BorderThickness="1" CornerRadius="6" Padding="8" Margin="0,8,0,0">
+                            <StackPanel>
+                                <DockPanel Margin="0,0,0,4">
+                                    <TextBlock DockPanel.Dock="Right" Text="{Binding MusicQueueCountText}" Foreground="#60A5FA" FontSize="10" VerticalAlignment="Center"/>
+                                    <TextBlock Text="🎵 Музыка комнаты" Foreground="#94A3B8" FontSize="11" FontWeight="SemiBold" FontFamily="Segoe UI Emoji, Segoe UI"/>
+                                </DockPanel>
+                                <TextBlock Text="{Binding MusicTrackTitle}" Foreground="#F1F5F9" FontSize="12" FontWeight="SemiBold"
+                                           TextTrimming="CharacterEllipsis" ToolTip="{Binding MusicTrackTitle}"/>
+                                <TextBlock Text="{Binding MusicTrackSubtitle}" Foreground="#94A3B8" FontSize="10" TextTrimming="CharacterEllipsis" Margin="0,1,0,4"/>
+                                <ProgressBar Minimum="0" Maximum="100" Value="{Binding MusicProgressPercent, Mode=OneWay}" Height="4"
+                                             Background="#0F172A" Foreground="#3B82F6" BorderThickness="0" Margin="0,0,0,6"
+                                             Visibility="{Binding HasMusicTrack, Converter={StaticResource BoolToVis}}"/>
+
+                                <WrapPanel Margin="0,0,0,6">
+                                    <Button Content="{Binding MusicPlayPauseIcon}" Style="{StaticResource IconButton}" Background="#2563EB"
+                                            Click="MusicPlayPause_Click" ToolTip="Пауза / продолжить для всех" Margin="0,0,4,4"/>
+                                    <Button Content="⏭" Style="{StaticResource IconButton}" Background="#252C3B"
+                                            Click="MusicSkip_Click" ToolTip="Следующий трек" Margin="0,0,4,4"/>
+                                    <Button Content="⏹" Style="{StaticResource IconButton}" Background="#252C3B"
+                                            Click="MusicStop_Click" ToolTip="Остановить и очистить очередь" Margin="0,0,4,4"/>
+                                    <Button Content="{Binding MusicWaveButtonText}" Click="MusicWave_Click"
+                                            ToolTip="Авто-волна: бесконечно подбирает похожие треки после текущего"
+                                            FontFamily="Segoe UI Emoji, Segoe UI" Margin="0,0,4,4">
+                                        <Button.Style>
+                                            <Style TargetType="Button" BasedOn="{StaticResource SmallButton}">
+                                                <Setter Property="Background" Value="#252C3B"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding IsMusicWaveEnabled}" Value="True">
+                                                        <Setter Property="Background" Value="#0284C7"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Button.Style>
+                                    </Button>
+                                    <Button Content="＋ Файл" Style="{StaticResource SmallButton}" Background="#252C3B"
+                                            Click="MusicAddFile_Click" ToolTip="Добавить MP3 / WAV / FLAC / OGG файл в очередь" Margin="0,0,4,4"/>
+                                    <Button x:Name="MusicWindowBtn" Content="🎧 Из окна" Style="{StaticResource SmallButton}" Background="#4F46E5"
+                                            Click="MusicFromWindow_Click" Margin="0,0,0,4" FontFamily="Segoe UI Emoji, Segoe UI"
+                                            Visibility="{Binding IsMusicHost, Converter={StaticResource BoolToVis}}"
+                                            ToolTip="Транслировать музыку прямо из окна (Яндекс Музыка «Моя волна», Spotify, браузер)"/>
+                                </WrapPanel>
+
+                                <Grid Margin="0,0,0,6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="MusicUrlBox" Grid.Column="0" Text="{Binding MusicUrlInput, UpdateSourceTrigger=PropertyChanged}"
+                                             FontSize="11" Padding="7,4" Margin="0,0,4,0" KeyDown="MusicUrlBox_KeyDown"
+                                             ToolTip="Название трека, ссылка YouTube / Яндекс Музыка / MP3 — нажмите Enter"/>
+                                    <Button Grid.Column="1" Content="＋" Style="{StaticResource SmallButton}" Background="#16A34A"
+                                            Margin="0" Padding="9,4" Click="MusicAddUrl_Click" ToolTip="Найти трек или добавить ссылку в очередь"/>
+                                </Grid>
+
+                                <!-- Личная громкость и отключение музыки только у себя -->
+                                <Grid Margin="0,0,0,4">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="34"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Button Grid.Column="0" Content="{Binding MusicMuteIcon}" Style="{StaticResource IconButton}" Background="#252C3B"
+                                            Margin="0,0,6,0" Padding="6,2" Click="MusicMute_Click" ToolTip="Выключить / включить музыку только у себя"/>
+                                    <Slider Grid.Column="1" Minimum="0" Maximum="200" Value="{Binding MusicVolumePercent}" VerticalAlignment="Center"
+                                            ToolTip="Ваша личная громкость музыки (не влияет на других)"/>
+                                    <TextBlock Grid.Column="2" Text="{Binding MusicVolumeLabel}" FontSize="10" Foreground="#94A3B8"
+                                               HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                </Grid>
+                                <CheckBox Content="Приглушать музыку, когда кто-то говорит" IsChecked="{Binding MusicAutoDucking}"
+                                          FontSize="10" Margin="0"/>
+
+                                <!-- Очередь треков -->
+                                <ScrollViewer MaxHeight="96" VerticalScrollBarVisibility="Auto" Margin="0,6,0,0"
+                                              Visibility="{Binding HasMusicQueue, Converter={StaticResource BoolToVis}}">
+                                    <ItemsControl ItemsSource="{Binding MusicQueue}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <DockPanel Margin="0,1">
+                                                    <Button DockPanel.Dock="Right" Content="✕" Style="{StaticResource IconButton}" Background="#2A1C22"
+                                                            Padding="4,0" FontSize="10" Margin="4,0,0,0" Click="MusicRemoveTrack_Click"
+                                                            ToolTip="Убрать трек из очереди"/>
+                                                    <TextBlock Text="{Binding Title}" Foreground="#CBD5E1" FontSize="10"
+                                                               TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
+                                                               ToolTip="{Binding Title}"/>
+                                                </DockPanel>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </ScrollViewer>
+                            </StackPanel>
+                        </Border>
                     </StackPanel>
                 </StackPanel>
                 </ScrollViewer>
@@ -542,10 +775,14 @@
             <Border Grid.Row="1" Background="#161B24" BorderBrush="#242C3B" BorderThickness="1" CornerRadius="10" Padding="12" Margin="0,0,0,6">
                 <StackPanel>
                     <Expander Header="⚙ Настройки голоса и звука" Foreground="#9CA3AF" Margin="0,0,0,8" FontFamily="Segoe UI Emoji, Segoe UI">
-                        <StackPanel Margin="0,6,0,0">
+                        <ScrollViewer MaxHeight="270" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                        <StackPanel Margin="0,6,4,0">
                             <TextBlock Text="Микрофон" Foreground="#9CA3AF" FontSize="11" Margin="0,0,0,3"/>
                             <ComboBox ItemsSource="{Binding InputDevices}" SelectedItem="{Binding SelectedInputDevice}"
-                                      DisplayMemberPath="Name" Margin="0,0,0,8"/>
+                                      DisplayMemberPath="Name" Margin="0,0,0,6"/>
+                            <Button Content="{Binding MicTestButtonText}" Style="{StaticResource SmallButton}" HorizontalAlignment="Left"
+                                    Margin="0,0,0,8" Click="ToggleMicTest_Click" FontFamily="Segoe UI Emoji, Segoe UI"
+                                    ToolTip="Услышать свой голос после обработки шумодавом RNNoise"/>
                             <TextBlock Text="Динамики / Наушники" Foreground="#9CA3AF" FontSize="11" Margin="0,0,0,3"/>
                             <ComboBox ItemsSource="{Binding OutputDevices}" SelectedItem="{Binding SelectedOutputDevice}"
                                       DisplayMemberPath="Name" Margin="0,0,0,8"/>
@@ -557,6 +794,12 @@
                             <Button Content="{Binding PushToTalkKeyText}" Style="{StaticResource SmallButton}" HorizontalAlignment="Left"
                                     Margin="0,0,0,8" Click="PttKey_Click" ToolTip="Нажмите, затем нажмите нужную клавишу или боковую кнопку мыши (Esc — отмена)"
                                     Visibility="{Binding PushToTalk, Converter={StaticResource BoolToVis}}"/>
+
+                            <TextBlock Text="Глобальные горячие клавиши (Esc — очистить)" Foreground="#9CA3AF" FontSize="10" Margin="0,0,0,3"/>
+                            <WrapPanel Margin="0,0,0,8">
+                                <Button Content="{Binding MuteHotkeyText}" Style="{StaticResource SmallButton}" Margin="0,0,6,4" Click="MuteHotkey_Click"/>
+                                <Button Content="{Binding DeafenHotkeyText}" Style="{StaticResource SmallButton}" Margin="0,0,0,4" Click="DeafenHotkey_Click"/>
+                            </WrapPanel>
 
                             <StackPanel Visibility="{Binding IsVoiceActivity, Converter={StaticResource BoolToVis}}">
                                 <TextBlock Text="{Binding VadThresholdLabel}" Foreground="#9CA3AF" FontSize="11" Margin="0,0,0,4"/>
@@ -575,7 +818,35 @@
                             </StackPanel>
                             <CheckBox Content="Звуки уведомлений" IsChecked="{Binding SoundsEnabled}"
                                       ToolTip="Вход/выход участников, сообщения, упоминания, начало трансляции"/>
+                            <Separator Background="#242C3B" Margin="0,6,0,6"/>
+                            <TextBlock Text="Всплывающие уведомления" Foreground="#9CA3AF" FontSize="11" Margin="0,0,0,3"/>
+                            <ComboBox ItemsSource="{Binding NotificationModes}" SelectedItem="{Binding SelectedNotificationMode}" Margin="0,0,0,6"/>
+                            <CheckBox Content="🌙 Не беспокоить (без попапов и звуков)" IsChecked="{Binding DoNotDisturb}" FontFamily="Segoe UI Emoji, Segoe UI"/>
+                            <CheckBox Content="Сворачивать в системный трей при закрытии" IsChecked="{Binding MinimizeToTray}"/>
+                            <CheckBox Content="🎮 Игровой оверлей (кто говорит поверх игр)" IsChecked="{Binding OverlayEnabled}" FontFamily="Segoe UI Emoji, Segoe UI"/>
+                            <Separator Background="#242C3B" Margin="0,6,0,6"/>
+                            <CheckBox Content="Автопроверка обновлений при запуске" IsChecked="{Binding AutoCheckUpdates}"
+                                      ToolTip="Проверяет обновления на GitHub и у хоста комнаты"/>
+                            <StackPanel Orientation="Horizontal" Margin="0,2,0,4">
+                                <Button Content="🔄 Проверить обновления" Style="{StaticResource SmallButton}" Click="CheckUpdates_Click"
+                                        IsEnabled="{Binding CanCheckUpdates}" FontFamily="Segoe UI Emoji, Segoe UI"/>
+                                <Button Content="📁 Папка релизов" Style="{StaticResource SmallButton}" Click="PickReleasesFolder_Click"
+                                        Margin="0" ToolTip="Папка с релизами LanVoice-v* на ПК хоста для раздачи друзьям (правый клик — сбросить)"
+                                        FontFamily="Segoe UI Emoji, Segoe UI">
+                                    <Button.ContextMenu>
+                                        <ContextMenu>
+                                            <MenuItem Header="📁 Выбрать папку релизов…" Click="PickReleasesFolder_Click"/>
+                                            <MenuItem Header="↺ Автоопределение (dist)" Click="ResetReleasesFolder_Click"/>
+                                        </ContextMenu>
+                                    </Button.ContextMenu>
+                                </Button>
+                            </StackPanel>
+                            <TextBlock Text="{Binding LocalReleasesFolderDisplay, StringFormat='Релизы хоста: {0}'}" Foreground="#64748B"
+                                       FontSize="10" TextTrimming="CharacterEllipsis" Margin="0,0,0,2"/>
+                            <TextBlock Text="{Binding UpdateStatusText}" Foreground="#93C5FD" FontSize="10" TextWrapping="Wrap"
+                                       Visibility="{Binding HasUpdateStatusText, Converter={StaticResource BoolToVis}}"/>
                         </StackPanel>
+                        </ScrollViewer>
                     </Expander>
 
                     <Grid>
@@ -617,11 +888,11 @@
         </Grid>
 
         <!-- ================= Правая колонка: Участники/Стримы сверху (только в комнате) + GridSplitter + Чат снизу ================= -->
-        <Grid Grid.Column="1">
+        <Grid x:Name="RightContentGrid" Grid.Column="1" SizeChanged="RightContentGrid_SizeChanged">
             <Grid.RowDefinitions>
                 <RowDefinition x:Name="StageRow" Height="0" MinHeight="0"/>
                 <RowDefinition x:Name="SplitterRow" Height="0"/>
-                <RowDefinition Height="*" MinHeight="170"/>
+                <RowDefinition x:Name="ChatRow" Height="*" MinHeight="170"/>
             </Grid.RowDefinitions>
 
             <!-- Верхняя половина: Участники и встроенные трансляции (показывается только в комнате) -->
@@ -645,7 +916,7 @@
                         </DockPanel>
                         <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                             <WrapPanel Orientation="Horizontal">
-                                <ItemsControl ItemsSource="{Binding Participants}" ItemTemplate="{StaticResource ParticipantTileTemplate}">
+                                <ItemsControl ItemsSource="{Binding CurrentChannelParticipants}" ItemTemplate="{StaticResource ParticipantTileTemplate}">
                                     <ItemsControl.ItemsPanel>
                                         <ItemsPanelTemplate><WrapPanel/></ItemsPanelTemplate>
                                     </ItemsControl.ItemsPanel>
@@ -682,6 +953,8 @@
                                                 Margin="0,0,6,0" ToolTip="Громкость стрима"/>
                                         <TextBlock Text="{Binding VolumeLabel}" Foreground="#D1D5DB" FontSize="11" VerticalAlignment="Center"
                                                    Width="36" Margin="0,0,8,0"/>
+                                        <Button Content="⛶" Style="{StaticResource IconButton}" Background="#263044"
+                                                Click="InlineStreamPopOut_Click" ToolTip="Открыть в отдельном окне" Margin="0,0,6,0"/>
                                         <Button Content="Свернуть" Style="{StaticResource SmallButton}" Background="#252C3B"
                                                 Click="CollapseFocusedStream_Click" Margin="0,0,6,0"/>
                                         <Button Content="✕" Style="{StaticResource IconButton}" Background="#3A1D24"
@@ -702,8 +975,9 @@
             </Border>
 
             <!-- Перетаскиваемый разделитель между участниками и чатом (виден только в комнате) -->
-            <GridSplitter Grid.Row="1" Height="10" HorizontalAlignment="Stretch" VerticalAlignment="Center"
+            <GridSplitter x:Name="StageChatSplitter" Grid.Row="1" Height="10" HorizontalAlignment="Stretch" VerticalAlignment="Center"
                           ResizeDirection="Rows" ResizeBehavior="PreviousAndNext" Cursor="SizeNS" Background="Transparent"
+                          DragDelta="StageChatSplitter_DragDelta" DragCompleted="StageChatSplitter_DragCompleted"
                           Visibility="{Binding IsInRoom, Converter={StaticResource BoolToVis}}"
                           ToolTip="Потяните вверх или вниз, чтобы изменить размер блоков">
                 <GridSplitter.Template>
@@ -735,14 +1009,42 @@
                     <RowDefinition Height="Auto"/>
                 </Grid.RowDefinitions>
 
-                <DockPanel Margin="0,0,8,8">
-                    <Button x:Name="ExpandSidebarChatBtn" DockPanel.Dock="Left" Content="▶ Панель" Style="{StaticResource SmallButton}"
-                            Background="#252C3B" Click="ToggleSidebar_Click" Visibility="Collapsed" Margin="0,0,8,0"
-                            ToolTip="Развернуть левую панель"/>
-                    <TextBlock Text="# чат" FontWeight="SemiBold" Foreground="#9CA3AF" VerticalAlignment="Center"/>
-                    <TextBlock Text="перетащите файлы сюда · правый клик по сообщению — действия" Foreground="#4B5563" FontSize="11"
-                               HorizontalAlignment="Right" VerticalAlignment="Center"/>
-                </DockPanel>
+                <StackPanel Margin="0,0,8,6">
+                    <DockPanel>
+                        <Button x:Name="ExpandSidebarChatBtn" DockPanel.Dock="Left" Content="▶ Панель" Style="{StaticResource SmallButton}"
+                                Background="#252C3B" Click="ToggleSidebar_Click" Visibility="Collapsed" Margin="0,0,8,0"
+                                ToolTip="Развернуть левую панель"/>
+                        <Button DockPanel.Dock="Right" Content="🔍" Style="{StaticResource IconButton}" Background="#252C3B"
+                                Click="ToggleChatSearch_Click" ToolTip="Поиск по чату (Ctrl+F)" Margin="6,0,0,0"/>
+                        <TextBlock Text="# чат" FontWeight="SemiBold" Foreground="#9CA3AF" VerticalAlignment="Center"/>
+                        <TextBlock Text="перетащите файлы · Ctrl+F — поиск · ПКМ — действия" Foreground="#4B5563" FontSize="11"
+                                   HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                    </DockPanel>
+
+                    <!-- Поиск по чату (Ctrl+F) -->
+                    <Border Background="#11161F" BorderBrush="#263147" BorderThickness="1" CornerRadius="6" Padding="6,4" Margin="0,6,0,0"
+                            Visibility="{Binding Chat.IsSearchOpen, Converter={StaticResource BoolToVis}}">
+                        <DockPanel>
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="{Binding Chat.SearchMatchesText}" Foreground="#94A3B8" FontSize="11" VerticalAlignment="Center" Margin="6,0"/>
+                                <Button Content="▲" Style="{StaticResource IconButton}" Click="ChatSearchPrev_Click" Padding="6,2" FontSize="10" ToolTip="Предыдущее"/>
+                                <Button Content="▼" Style="{StaticResource IconButton}" Click="ChatSearchNext_Click" Padding="6,2" FontSize="10" ToolTip="Следующее"/>
+                                <Button Content="✕" Style="{StaticResource IconButton}" Click="ChatSearchClose_Click" Padding="6,2" FontSize="10" ToolTip="Закрыть (Esc)"/>
+                            </StackPanel>
+                            <TextBox x:Name="ChatSearchBox" Text="{Binding Chat.SearchQuery, UpdateSourceTrigger=PropertyChanged}"
+                                     FontSize="12" Padding="7,3" KeyDown="ChatSearchBox_KeyDown"/>
+                        </DockPanel>
+                    </Border>
+
+                    <!-- Закреплённое сообщение -->
+                    <Border Background="#1E2538" BorderBrush="#3B82F6" BorderThickness="1" CornerRadius="6" Padding="8,5" Margin="0,6,0,0"
+                            Cursor="Hand" MouseLeftButtonDown="PinnedBanner_Click"
+                            ToolTip="Нажмите, чтобы перейти к закреплённому сообщению"
+                            Visibility="{Binding Chat.HasPinnedMessages, Converter={StaticResource BoolToVis}}">
+                        <TextBlock Text="{Binding Chat.PinnedBannerText}" Foreground="#BFDBFE" FontSize="11" TextTrimming="CharacterEllipsis"
+                                   FontFamily="Segoe UI Emoji, Segoe UI"/>
+                    </Border>
+                </StackPanel>
 
                 <ScrollViewer x:Name="ChatScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                     <ItemsControl x:Name="MessageList" ItemsSource="{Binding Chat.Messages}">
@@ -983,6 +1285,7 @@
                         <ColumnDefinition Width="Auto"/>
                         <ColumnDefinition Width="Auto"/>
                         <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
                     <Button Grid.Column="0" Content="📎" Background="#2A303D" Padding="11,6" Margin="0,0,6,0" FontSize="14"
                             FontFamily="Segoe UI Emoji" VerticalAlignment="Bottom" Click="AttachFile_Click" ToolTip="Отправить файлы"/>
@@ -1004,12 +1307,62 @@
                             </TextBlock.Style>
                         </TextBlock>
                     </Grid>
-                    <Button x:Name="GifButton" Grid.Column="2" Content="GIF" Background="#2A303D" Padding="9,6" Margin="6,0,0,0" FontSize="12"
+                    <Button x:Name="SoundboardButton" Grid.Column="2" Content="🔊" Background="#2A303D" Padding="9,6" Margin="6,0,0,0" FontSize="13"
+                            FontFamily="Segoe UI Emoji" VerticalAlignment="Bottom" Click="Soundboard_Click" ToolTip="Саундборд"/>
+                    <Button x:Name="GifButton" Grid.Column="3" Content="GIF" Background="#2A303D" Padding="9,6" Margin="6,0,0,0" FontSize="12"
                             FontWeight="Bold" VerticalAlignment="Bottom" Click="GifPicker_Click" ToolTip="Поиск GIF (Giphy)"/>
-                    <Button x:Name="PickerButton" Grid.Column="3" Content="😊" Background="#2A303D" Padding="10,6" Margin="6,0,0,0" FontSize="14"
+                    <Button x:Name="PickerButton" Grid.Column="4" Content="😊" Background="#2A303D" Padding="10,6" Margin="6,0,0,0" FontSize="14"
                             FontFamily="Segoe UI Emoji" VerticalAlignment="Bottom" Click="Picker_Click" ToolTip="Эмодзи, стикеры и GIF"/>
-                    <Button Grid.Column="4" Content="➤" Padding="13,6" Margin="6,0,0,0" FontSize="14" VerticalAlignment="Bottom"
+                    <Button Grid.Column="5" Content="➤" Padding="13,6" Margin="6,0,0,0" FontSize="14" VerticalAlignment="Bottom"
                             Click="SendChat_Click" ToolTip="Отправить (Enter)"/>
+
+                    <!-- Саундборд -->
+                    <Popup x:Name="SoundboardPopup" PlacementTarget="{Binding ElementName=SoundboardButton}" Placement="Top"
+                           StaysOpen="False" AllowsTransparency="True" HorizontalOffset="-220" VerticalOffset="-6">
+                        <Border Background="#111214" BorderBrush="#2E3644" BorderThickness="1" CornerRadius="8" Width="310" Padding="8">
+                            <StackPanel>
+                                <DockPanel Margin="0,0,0,6">
+                                    <Button DockPanel.Dock="Right" Content="＋ Звук" Style="{StaticResource SmallButton}" Margin="0"
+                                            Click="AddSoundboardClip_Click" ToolTip="Добавить короткий MP3/WAV звук (до 240 КБ)"/>
+                                    <TextBlock Text="🔊 Саундборд" Foreground="#E2E8F0" FontWeight="SemiBold" FontSize="12" VerticalAlignment="Center"
+                                               FontFamily="Segoe UI Emoji, Segoe UI"/>
+                                </DockPanel>
+                                <Grid Margin="0,0,0,6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="34"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Button Grid.Column="0" Content="{Binding SoundboardMuteIcon}" Style="{StaticResource IconButton}" Background="#252C3B"
+                                            Margin="0,0,6,0" Padding="6,2" Click="SoundboardMute_Click" ToolTip="Заглушить саундборд у себя"/>
+                                    <Slider Grid.Column="1" Minimum="0" Maximum="200" Value="{Binding SoundboardVolumePercent}" VerticalAlignment="Center"/>
+                                    <TextBlock Grid.Column="2" Text="{Binding SoundboardVolumeLabel}" FontSize="10" Foreground="#94A3B8"
+                                               HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                </Grid>
+                                <ScrollViewer MaxHeight="200" VerticalScrollBarVisibility="Auto">
+                                    <ItemsControl ItemsSource="{Binding Soundboard.Clips}">
+                                        <ItemsControl.ItemsPanel>
+                                            <ItemsPanelTemplate><WrapPanel/></ItemsPanelTemplate>
+                                        </ItemsControl.ItemsPanel>
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <Button Content="{Binding Name}" Style="{StaticResource SmallButton}" Background="#252C3B"
+                                                        Margin="0,0,5,5" Padding="9,6" Click="SoundboardClip_Click"
+                                                        FontFamily="Segoe UI Emoji, Segoe UI">
+                                                    <Button.ContextMenu>
+                                                        <ContextMenu>
+                                                            <MenuItem Header="🗑 Удалить звук" Click="RemoveSoundboardClip_Click"
+                                                                      Visibility="{Binding IsCustom, Converter={StaticResource BoolToVis}}"/>
+                                                        </ContextMenu>
+                                                    </Button.ContextMenu>
+                                                </Button>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </ScrollViewer>
+                            </StackPanel>
+                        </Border>
+                    </Popup>
 
                     <!-- Эмодзи, стикеры и GIF -->
                     <Popup x:Name="PickerPopup" PlacementTarget="{Binding ElementName=PickerButton}" Placement="Top"

@@ -21,14 +21,7 @@ public class ReconnectAndDiscoveryTests
         }
     }
 
-    private static int FreePort(IPAddress address)
-    {
-        var l = new TcpListener(address, 0);
-        l.Start();
-        int port = ((IPEndPoint)l.LocalEndpoint).Port;
-        l.Stop();
-        return port;
-    }
+    private static int FreePort(IPAddress address) => MainWindowEndToEndTests.FreePort(address);
 
     /// <summary>
     /// A real adapter address (like a Radmin/LAN IP): its beacons are broadcasts that reach every listener.

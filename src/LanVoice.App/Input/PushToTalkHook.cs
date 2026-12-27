@@ -43,29 +43,118 @@ public sealed class PushToTalkHook : IDisposable
 
     private readonly HookProc _keyboardProc;
     private readonly HookProc _mouseProc;
+    private readonly IntPtr _hMod;
     private IntPtr _keyboardHook;
     private IntPtr _mouseHook;
+    private int _keyCode = 0x56; // V
+    private bool _pushToTalkEnabled = true;
+    private int _muteHotkey;
+    private int _deafenHotkey;
+    private Action<int>? _captureNextKey;
     private bool _pressed;
+    private bool _muteDown;
+    private bool _deafenDown;
+    private bool _disposed;
 
     public PushToTalkHook()
     {
         _keyboardProc = KeyboardProc;
         _mouseProc = MouseProc;
         using var module = Process.GetCurrentProcess().MainModule;
-        IntPtr hMod = GetModuleHandle(module?.ModuleName);
-        _keyboardHook = SetWindowsHookEx(WH_KEYBOARD_LL, _keyboardProc, hMod, 0);
-        _mouseHook = SetWindowsHookEx(WH_MOUSE_LL, _mouseProc, hMod, 0);
+        _hMod = GetModuleHandle(module?.ModuleName);
+        _keyboardHook = SetWindowsHookEx(WH_KEYBOARD_LL, _keyboardProc, _hMod, 0);
+        UpdateHooks();
         if (_keyboardHook == IntPtr.Zero && _mouseHook == IntPtr.Zero)
             throw new InvalidOperationException("Не удалось установить перехват клавиши push-to-talk.");
     }
 
+    private static bool IsMouseVirtualKey(int vk) => vk is VkMButton or VkXButton1 or VkXButton2;
+
+    private bool NeedsMouseHook =>
+        (_pushToTalkEnabled && IsMouseVirtualKey(_keyCode)) ||
+        IsMouseVirtualKey(_muteHotkey) ||
+        IsMouseVirtualKey(_deafenHotkey) ||
+        _captureNextKey != null;
+
+    private void UpdateHooks()
+    {
+        if (_disposed)
+            return;
+
+        if (NeedsMouseHook)
+        {
+            if (_mouseHook == IntPtr.Zero)
+                _mouseHook = SetWindowsHookEx(WH_MOUSE_LL, _mouseProc, _hMod, 0);
+        }
+        else if (_mouseHook != IntPtr.Zero)
+        {
+            UnhookWindowsHookEx(_mouseHook);
+            _mouseHook = IntPtr.Zero;
+        }
+    }
+
     /// <summary>Virtual-key code of the push-to-talk key (keyboard VK or <see cref="VkXButton1"/>/<see cref="VkXButton2"/>/<see cref="VkMButton"/>).</summary>
-    public int KeyCode { get; set; } = 0x56; // V
+    public int KeyCode
+    {
+        get => _keyCode;
+        set
+        {
+            if (_keyCode == value) return;
+            _keyCode = value;
+            UpdateHooks();
+        }
+    }
+
+    public bool PushToTalkEnabled
+    {
+        get => _pushToTalkEnabled;
+        set
+        {
+            if (_pushToTalkEnabled == value) return;
+            _pushToTalkEnabled = value;
+            UpdateHooks();
+        }
+    }
+
+    /// <summary>Global toggle-mute hotkey virtual-key code (0 = disabled).</summary>
+    public int MuteHotkey
+    {
+        get => _muteHotkey;
+        set
+        {
+            if (_muteHotkey == value) return;
+            _muteHotkey = value;
+            UpdateHooks();
+        }
+    }
+
+    /// <summary>Global toggle-deafen hotkey virtual-key code (0 = disabled).</summary>
+    public int DeafenHotkey
+    {
+        get => _deafenHotkey;
+        set
+        {
+            if (_deafenHotkey == value) return;
+            _deafenHotkey = value;
+            UpdateHooks();
+        }
+    }
 
     /// <summary>When set, the next pressed key is reported here instead of being treated as push-to-talk.</summary>
-    public Action<int>? CaptureNextKey { get; set; }
+    public Action<int>? CaptureNextKey
+    {
+        get => _captureNextKey;
+        set
+        {
+            if (ReferenceEquals(_captureNextKey, value)) return;
+            _captureNextKey = value;
+            UpdateHooks();
+        }
+    }
 
     public event Action<bool>? PressedChanged;
+    public event Action? MuteHotkeyPressed;
+    public event Action? DeafenHotkeyPressed;
 
     private IntPtr KeyboardProc(int nCode, IntPtr wParam, IntPtr lParam)
     {
@@ -108,7 +197,33 @@ public sealed class PushToTalkHook : IDisposable
             return;
         }
 
-        if (vk != KeyCode)
+        if (MuteHotkey != 0 && vk == MuteHotkey)
+        {
+            if (down && !_muteDown)
+            {
+                _muteDown = true;
+                MuteHotkeyPressed?.Invoke();
+            }
+            else if (up)
+            {
+                _muteDown = false;
+            }
+        }
+
+        if (DeafenHotkey != 0 && vk == DeafenHotkey)
+        {
+            if (down && !_deafenDown)
+            {
+                _deafenDown = true;
+                DeafenHotkeyPressed?.Invoke();
+            }
+            else if (up)
+            {
+                _deafenDown = false;
+            }
+        }
+
+        if (!PushToTalkEnabled || vk != KeyCode)
             return;
 
         if (down && !_pressed)
@@ -125,6 +240,7 @@ public sealed class PushToTalkHook : IDisposable
 
     public static string KeyName(int vk) => vk switch
     {
+        0 => "Не назначена",
         VkXButton1 => "Мышь 4",
         VkXButton2 => "Мышь 5",
         VkMButton => "Колесо мыши",
@@ -146,6 +262,7 @@ public sealed class PushToTalkHook : IDisposable
 
     public void Dispose()
     {
+        _disposed = true;
         if (_keyboardHook != IntPtr.Zero)
         {
             UnhookWindowsHookEx(_keyboardHook);

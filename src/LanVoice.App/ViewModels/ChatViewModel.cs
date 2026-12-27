@@ -103,6 +103,7 @@ public sealed class ChatMessageItem : ObservableObject
     private double _progress;
     private string _transferText = "";
     private bool _isHighlighted;
+    private bool _showHeader;
     private ImageSource? _avatarImage;
 
     public ChatMessageItem(ChatViewModel owner, ChatMessageInfo info, bool isOwn, bool showHeader, bool isMention, string? replyAuthor, string? replyText, int epoch = 0, ImageSource? avatarImage = null)
@@ -111,7 +112,7 @@ public sealed class ChatMessageItem : ObservableObject
         Epoch = epoch;
         _info = info;
         IsOwn = isOwn;
-        ShowHeader = showHeader;
+        _showHeader = showHeader;
         IsMention = isMention;
         ReplyAuthor = replyAuthor;
         ReplyText = replyText;
@@ -132,6 +133,7 @@ public sealed class ChatMessageItem : ObservableObject
         OpenCommand = new RelayCommand(_ => _owner.Open(this));
         ShowInFolderCommand = new RelayCommand(_ => _owner.ShowInFolder(this));
         JumpToReplyCommand = new RelayCommand(_ => _owner.JumpTo(_info.ReplyToId));
+        PinCommand = new RelayCommand(_ => _ = _owner.TogglePinAsync(this));
     }
 
     public ChatMessageInfo Info => _info;
@@ -141,7 +143,11 @@ public sealed class ChatMessageItem : ObservableObject
     public int Epoch { get; }
     public ushort FromPeerId => _info.FromPeerId;
     public bool IsOwn { get; }
-    public bool ShowHeader { get; }
+    public bool ShowHeader
+    {
+        get => _showHeader;
+        set => Set(ref _showHeader, value);
+    }
     public bool IsMention { get; }
     public string Nickname => _info.Nickname;
     public string Initials { get; }
@@ -158,6 +164,9 @@ public sealed class ChatMessageItem : ObservableObject
     public string Text => _info.Text;
     public bool HasText => !string.IsNullOrEmpty(_info.Text);
     public bool IsEdited => _info.IsEdited;
+    public bool IsPinned => _info.IsPinned;
+    public bool CanPin => IsOwn || _owner.IsHost;
+    public string PinMenuText => IsPinned ? "📌 Открепить" : "📌 Закрепить";
     public string TimeText { get; }
     public Brush NickBrush { get; }
     public IEnumerable<string> MentionNames => _owner.MentionNames;
@@ -257,6 +266,7 @@ public sealed class ChatMessageItem : ObservableObject
     public ICommand OpenCommand { get; }
     public ICommand ShowInFolderCommand { get; }
     public ICommand JumpToReplyCommand { get; }
+    public ICommand PinCommand { get; }
     public IReadOnlyList<string> QuickReactions => ChatViewModel.QuickReactions;
 
     public void Update(ChatMessageInfo info)
@@ -265,6 +275,8 @@ public sealed class ChatMessageItem : ObservableObject
         OnPropertyChanged(nameof(Text));
         OnPropertyChanged(nameof(HasText));
         OnPropertyChanged(nameof(IsEdited));
+        OnPropertyChanged(nameof(IsPinned));
+        OnPropertyChanged(nameof(PinMenuText));
         RebuildReactions();
     }
 
@@ -319,10 +331,10 @@ public sealed class UploadItem : ObservableObject
     }
 }
 
-public sealed class ChatViewModel : ObservableObject
+public sealed class ChatViewModel : ObservableObject, IDisposable
 {
     public const long AutoDownloadImageLimit = 25L * 1024 * 1024;
-    public const int MaxMessagesInView = 300;
+    public const int MaxMessagesInView = 200;
     private static readonly Guid DownloadsFolderId = new("374DE290-123F-4565-9164-39C4925E467B");
 
     public static readonly IReadOnlyList<string> QuickReactions =
@@ -348,8 +360,9 @@ public sealed class ChatViewModel : ObservableObject
     private readonly Func<bool> _isWindowActive;
     private readonly Action _flash;
     private readonly SemaphoreSlim _uploadSlots = new(2, 2);
-    private readonly string _cacheDir = Path.Combine(Path.GetTempPath(), "LanVoice", "cache");
+    private readonly string _cacheDir = Path.Combine(Path.GetTempPath(), "LanVoice", $"cache-{Environment.ProcessId}");
     private readonly string _outgoingDir = Path.Combine(Path.GetTempPath(), "LanVoice", "outgoing");
+    private int _disposed;
     private readonly Dictionary<ushort, (string Nick, DateTime Until)> _typing = new();
     private readonly DispatcherTimer _typingTimer;
     private CancellationTokenSource _roomCts = new();
@@ -404,6 +417,132 @@ public sealed class ChatViewModel : ObservableObject
 
     /// <summary>Asks the view to scroll a message into view.</summary>
     public event Action<ChatMessageItem>? ScrollToRequested;
+
+    /// <summary>Raised on the UI thread for incoming non-own messages (after quiet history window) for toast popups.</summary>
+    public event Action<ChatMessageItem, bool>? IncomingNotification;
+
+    // ---------------- Search & Pinned Messages ----------------
+
+    private bool _isSearchOpen;
+    private string _searchQuery = "";
+    private List<ChatMessageItem> _searchMatches = [];
+    private int _searchIndex = -1;
+    private int _pinnedCycleIndex;
+
+    public bool IsSearchOpen
+    {
+        get => _isSearchOpen;
+        set
+        {
+            if (Set(ref _isSearchOpen, value) && !value)
+                SearchQuery = "";
+        }
+    }
+
+    public string SearchQuery
+    {
+        get => _searchQuery;
+        set
+        {
+            if (Set(ref _searchQuery, value))
+                RecomputeSearchMatches(jumpToLast: true);
+        }
+    }
+
+    public string SearchMatchesText => string.IsNullOrWhiteSpace(_searchQuery)
+        ? ""
+        : _searchMatches.Count == 0
+            ? "0 совпадений"
+            : $"{_searchIndex + 1} / {_searchMatches.Count}";
+
+    public void OpenSearch() => IsSearchOpen = true;
+
+    public void CloseSearch() => IsSearchOpen = false;
+
+    public void SearchNext()
+    {
+        if (_searchMatches.Count == 0) return;
+        _searchIndex = (_searchIndex + 1) % _searchMatches.Count;
+        OnPropertyChanged(nameof(SearchMatchesText));
+        HighlightAndScroll(_searchMatches[_searchIndex]);
+    }
+
+    public void SearchPrev()
+    {
+        if (_searchMatches.Count == 0) return;
+        _searchIndex = (_searchIndex - 1 + _searchMatches.Count) % _searchMatches.Count;
+        OnPropertyChanged(nameof(SearchMatchesText));
+        HighlightAndScroll(_searchMatches[_searchIndex]);
+    }
+
+    private void RecomputeSearchMatches(bool jumpToLast)
+    {
+        string q = _searchQuery.Trim();
+        if (q.Length == 0)
+        {
+            _searchMatches = [];
+            _searchIndex = -1;
+            OnPropertyChanged(nameof(SearchMatchesText));
+            return;
+        }
+
+        _searchMatches = Messages.Where(m =>
+            m.Text.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+            m.Nickname.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+            m.FileName.Contains(q, StringComparison.OrdinalIgnoreCase)).ToList();
+
+        _searchIndex = _searchMatches.Count > 0 ? (jumpToLast ? _searchMatches.Count - 1 : 0) : -1;
+        OnPropertyChanged(nameof(SearchMatchesText));
+        if (_searchIndex >= 0)
+            HighlightAndScroll(_searchMatches[_searchIndex]);
+    }
+
+    private void HighlightAndScroll(ChatMessageItem target)
+    {
+        ScrollToRequested?.Invoke(target);
+        target.IsHighlighted = true;
+        _ = Task.Delay(1600).ContinueWith(_ => _dispatcher.BeginInvoke(() => target.IsHighlighted = false));
+    }
+
+    public List<ChatMessageItem> PinnedMessages => Messages.Where(m => m.IsPinned).ToList();
+    public bool HasPinnedMessages => Messages.Any(m => m.IsPinned);
+
+    public string PinnedBannerText
+    {
+        get
+        {
+            var pinned = PinnedMessages;
+            if (pinned.Count == 0) return "";
+            var shown = pinned[Math.Clamp(_pinnedCycleIndex, 0, pinned.Count - 1)];
+            string countSuffix = pinned.Count > 1 ? $" ({_pinnedCycleIndex + 1}/{pinned.Count})" : "";
+            return $"📌 {shown.Nickname}: {Preview(shown.Info)}{countSuffix}";
+        }
+    }
+
+    public void JumpToNextPinned()
+    {
+        var pinned = PinnedMessages;
+        if (pinned.Count == 0) return;
+        if (_pinnedCycleIndex >= pinned.Count)
+            _pinnedCycleIndex = 0;
+        var target = pinned[_pinnedCycleIndex];
+        HighlightAndScroll(target);
+        _pinnedCycleIndex = (_pinnedCycleIndex + 1) % pinned.Count;
+        RefreshPinnedBanner();
+    }
+
+    public async Task TogglePinAsync(ChatMessageItem item)
+    {
+        if (!_canChat || !item.CanPin) return;
+        try { await _client.TogglePinAsync(item.MessageId); }
+        catch (Exception ex) { _setStatus($"Не удалось закрепить сообщение: {ex.Message}"); }
+    }
+
+    private void RefreshPinnedBanner()
+    {
+        OnPropertyChanged(nameof(HasPinnedMessages));
+        OnPropertyChanged(nameof(PinnedBannerText));
+    }
 
     public ushort LocalPeerId => _client.LocalPeerId;
     public bool IsHost { get; set; }
@@ -539,8 +678,14 @@ public sealed class ChatViewModel : ObservableObject
         _peerAvatars.TryGetValue(info.FromPeerId, out var avatar);
         var item = new ChatMessageItem(this, info, isOwn, showHeader, isMention, replyAuthor, replyText, _epoch, avatar);
         Messages.Add(item);
+        bool trimmed = false;
         while (Messages.Count > MaxMessagesInView)
+        {
             Messages.RemoveAt(0);
+            trimmed = true;
+        }
+        if (trimmed)
+            RecalculateHeaders();
 
         if (_typing.Remove(info.FromPeerId))
             RefreshTyping();
@@ -560,12 +705,16 @@ public sealed class ChatViewModel : ObservableObject
                 _playSound(SoundEffect.Message);
                 _flash();
             }
+            IncomingNotification?.Invoke(item, isMention);
         }
+
+        if (info.IsPinned)
+            RefreshPinnedBanner();
 
         MessageAdded?.Invoke(!isOwn);
     }
 
-    /// <summary>Edit, reaction or deletion. Must be called on the UI thread.</summary>
+    /// <summary>Edit, reaction, pin or deletion. Must be called on the UI thread.</summary>
     public void OnMessageUpdated(ChatMessageInfo info)
     {
         var item = Find(info.MessageId);
@@ -575,12 +724,15 @@ public sealed class ChatViewModel : ObservableObject
         if (info.IsDeleted)
         {
             Messages.Remove(item);
+            RecalculateHeaders();
             if (ReferenceEquals(_replyTarget, item) || ReferenceEquals(_editTarget, item))
                 CancelReplyOrEdit();
+            RefreshPinnedBanner();
             return;
         }
 
         item.Update(info);
+        RefreshPinnedBanner();
     }
 
     public void OnPeerTyping(ushort peerId, string nickname)
@@ -645,8 +797,44 @@ public sealed class ChatViewModel : ObservableObject
         _typing.Clear();
         RefreshTyping();
         CancelReplyOrEdit();
+        CleanupCacheDirectory();
         // History replayed right after joining should not chime.
         _quietUntilUtc = DateTime.UtcNow.AddSeconds(2);
+    }
+
+    private void RecalculateHeaders()
+    {
+        for (int i = 0; i < Messages.Count; i++)
+        {
+            var cur = Messages[i];
+            var prev = i > 0 ? Messages[i - 1] : null;
+            cur.ShowHeader = prev == null ||
+                             prev.Epoch != cur.Epoch ||
+                             prev.FromPeerId != cur.FromPeerId ||
+                             cur.Info.TimestampUnixMs - prev.Info.TimestampUnixMs > 5 * 60 * 1000 ||
+                             cur.Info.ReplyToId != null;
+        }
+    }
+
+    private void CleanupCacheDirectory()
+    {
+        try
+        {
+            if (Directory.Exists(_cacheDir))
+                Directory.Delete(_cacheDir, recursive: true);
+        }
+        catch { }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+        _typingTimer.Stop();
+        try { _roomCts.Cancel(); } catch { }
+        try { _roomCts.Dispose(); } catch { }
+        _uploadSlots.Dispose();
+        CleanupCacheDirectory();
     }
 
     // ---------------- Composer ----------------
@@ -804,7 +992,7 @@ public sealed class ChatViewModel : ObservableObject
                 _setStatus("Этот стикер уже есть в «Моих стикерах».");
                 return;
             }
-            var named = Path.Combine(Path.GetDirectoryName(path)!, item.FileName);
+            var named = Path.Combine(Path.GetDirectoryName(path)!, RoomServer.SanitizeFileName(item.FileName));
             Stickers.Add(File.Exists(named) ? named : path);
             _setStatus("Стикер сохранён в «Мои стикеры».");
         }

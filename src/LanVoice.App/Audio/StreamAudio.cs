@@ -37,14 +37,19 @@ public sealed class StreamAudioCapture : IAsyncDisposable
     /// <summary>Frames that carried sound and were sent.</summary>
     public long FramesSent { get; private set; }
 
-    public static async Task<StreamAudioCapture> StartAsync(Action<byte[]> onPacket, Action<string> onError)
+    public static async Task<StreamAudioCapture> StartAsync(Action<byte[]> onPacket, Action<string> onError, uint? includeProcessId = null)
     {
         if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041))
             throw new PlatformNotSupportedException("звук трансляции требует Windows 10 версии 2004 или новее");
 
         // 16-bit PCM is the format Microsoft's process-loopback sample uses; float is converted here.
+        uint targetPid = includeProcessId is uint pid && pid != 0 ? pid : (uint)Environment.ProcessId;
+        var mode = includeProcessId is uint p && p != 0
+            ? ProcessLoopbackMode.IncludeTargetProcessTree
+            : ProcessLoopbackMode.ExcludeTargetProcessTree;
+
         var recorder = await new WasapiRecorderBuilder()
-            .WithProcessLoopback((uint)Environment.ProcessId, ProcessLoopbackMode.ExcludeTargetProcessTree)
+            .WithProcessLoopback(targetPid, mode)
             .WithFormat(new WaveFormat(StreamAudioEncoder.SampleRate, 16, StreamAudioEncoder.Channels))
             .WithBufferLength(40)
             .BuildAsync()
@@ -213,7 +218,11 @@ public sealed class StreamAudioPlayer : IDisposable
             ReadFully = false
         };
         _volume = new VolumeSampleProvider(new JitterProvider(_buffer));
+        OpenOutputLocked(outputDeviceId);
+    }
 
+    private void OpenOutputLocked(string? outputDeviceId)
+    {
         try
         {
             using var enumerator = new MMDeviceEnumerator();
@@ -253,6 +262,22 @@ public sealed class StreamAudioPlayer : IDisposable
             _output = null;
             _device?.Dispose();
             _device = null;
+        }
+    }
+
+    public void SwitchOutputDevice(string? outputDeviceId)
+    {
+        lock (_sync)
+        {
+            if (_disposed)
+                return;
+            try { _output?.Stop(); } catch { }
+            _output?.Dispose();
+            _output = null;
+            _device?.Dispose();
+            _device = null;
+            OpenOutputLocked(outputDeviceId);
+            ApplyVolume();
         }
     }
 

@@ -137,6 +137,14 @@ public static class VoicePacketCodec
         ReadOnlySpan<byte> datagram,
         AesGcm gcm,
         bool isServerToClient,
+        out VoicePacket packet) =>
+        TryDecrypt(datagram, gcm, isServerToClient, replayWindow: null, out packet);
+
+    public static bool TryDecrypt(
+        ReadOnlySpan<byte> datagram,
+        AesGcm gcm,
+        bool isServerToClient,
+        VoiceReplayWindow? replayWindow,
         out VoicePacket packet)
     {
         packet = default;
@@ -156,6 +164,9 @@ public static class VoicePacketCodec
         uint sequence = BinaryPrimitives.ReadUInt32LittleEndian(header[8..]);
         uint timestampSamples = BinaryPrimitives.ReadUInt32LittleEndian(header[12..]);
         uint packetNonce = BinaryPrimitives.ReadUInt32LittleEndian(header[16..]);
+
+        if (replayWindow != null && !replayWindow.IsCandidateFresh(packetNonce))
+            return false;
 
         int payloadLen = datagram.Length - AudioConstants.EncryptedVoiceOverheadBytes;
         if (payloadLen > AudioConstants.MaxOpusPayloadBytes)
@@ -182,7 +193,75 @@ public static class VoicePacketCodec
             return false;
         }
 
+        if (replayWindow != null && !replayWindow.TryAcceptAuthenticated(packetNonce))
+            return false;
+
         packet = new VoicePacket(peerId, sessionToken, sequence, timestampSamples, plaintext);
+        return true;
+    }
+}
+
+/// <summary>
+/// RFC 6479 64-packet sliding anti-replay window for encrypted UDP voice datagrams.
+/// Window state only advances after AES-GCM authentication succeeds.
+/// </summary>
+public sealed class VoiceReplayWindow
+{
+    private const int WindowSize = 64;
+    private bool _initialized;
+    private uint _highestNonce;
+    private ulong _bitmap;
+
+    public void Reset()
+    {
+        _initialized = false;
+        _highestNonce = 0;
+        _bitmap = 0;
+    }
+
+    public bool IsCandidateFresh(uint packetNonce)
+    {
+        if (!_initialized)
+            return true;
+
+        int diff = unchecked((int)(packetNonce - _highestNonce));
+        if (diff > 0)
+            return true;
+
+        int age = -diff;
+        if (age >= WindowSize)
+            return false;
+
+        return (_bitmap & (1UL << age)) == 0;
+    }
+
+    public bool TryAcceptAuthenticated(uint packetNonce)
+    {
+        if (!_initialized)
+        {
+            _initialized = true;
+            _highestNonce = packetNonce;
+            _bitmap = 1UL;
+            return true;
+        }
+
+        int diff = unchecked((int)(packetNonce - _highestNonce));
+        if (diff > 0)
+        {
+            _bitmap = diff >= WindowSize ? 1UL : (_bitmap << diff) | 1UL;
+            _highestNonce = packetNonce;
+            return true;
+        }
+
+        int age = -diff;
+        if (age >= WindowSize)
+            return false;
+
+        ulong mask = 1UL << age;
+        if ((_bitmap & mask) != 0)
+            return false;
+
+        _bitmap |= mask;
         return true;
     }
 }

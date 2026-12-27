@@ -18,7 +18,8 @@ public sealed record ParticipantSnapshot(
     bool IsStreaming = false,
     int StreamViewers = 0,
     string? AvatarBase64 = null,
-    string? EndpointIp = null);
+    string? EndpointIp = null,
+    int ChannelId = 1);
 
 public sealed partial class VoiceClient : IAsyncDisposable
 {
@@ -35,14 +36,42 @@ public sealed partial class VoiceClient : IAsyncDisposable
         public int StreamViewers { get; set; }
         public string? AvatarBase64 { get; set; }
         public string? EndpointIp { get; set; }
+        public int ChannelId { get; set; } = 1;
         public float Volume { get; set; } = 1.0f;
         public long LastVoiceTickMs { get; set; } = -1;
         public JitterBuffer Jitter { get; } = new();
         public OpusCodec Decoder { get; } = new();
         public VoiceAutoGain AutoGain { get; } = new();
         public float[] ScratchFrame { get; } = new float[AudioConstants.FrameSamples];
+        private readonly float[] _driftScratch = new float[AudioConstants.FrameSamples];
 
         public bool DecodeFrame(byte[] payload) => DecodeCore(payload, decodeFec: false, plc: false);
+
+        public bool DecodeDriftTrimmedFrame(byte[] payload, byte[] trimmedNextPayload)
+        {
+            lock (_codecLock)
+            {
+                if (_disposed)
+                    return false;
+
+                try
+                {
+                    Decoder.Decode(payload, ScratchFrame, decodeFec: false);
+                    Decoder.Decode(trimmedNextPayload, _driftScratch, decodeFec: false);
+                    float inv = 1f / ScratchFrame.Length;
+                    for (int i = 0; i < ScratchFrame.Length; i++)
+                    {
+                        float t = (i + 1) * inv;
+                        ScratchFrame[i] = ScratchFrame[i] * (1f - t) + _driftScratch[i] * t;
+                    }
+                    return true;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+        }
 
         public bool DecodeFecFrame(byte[] nextPayload) => DecodeCore(nextPayload, decodeFec: true, plc: false);
 
@@ -111,6 +140,7 @@ public sealed partial class VoiceClient : IAsyncDisposable
     private int _dataPort;
     private string? _roomPassword;
     private readonly object _voiceCipherLock = new();
+    private readonly VoiceReplayWindow _s2cReplayWindow = new();
     private AesGcm? _voiceGcm;
     private uint _c2sVoiceNonce;
     private volatile bool _isLocalStreaming;
@@ -134,6 +164,9 @@ public sealed partial class VoiceClient : IAsyncDisposable
     private volatile bool _isDeafened;
     private volatile bool _isLocalSpeaking;
     private volatile int _rttMs;
+    private readonly object _channelLock = new();
+    private List<VoiceChannelInfo> _channels = [new VoiceChannelInfo(1, "Основной", IsDefault: true)];
+    private volatile int _localChannelId = 1;
     private string _localNickname = "Я";
     private string? _localAvatarBase64;
     private string? _localEndpointIp;
@@ -188,11 +221,60 @@ public sealed partial class VoiceClient : IAsyncDisposable
     public event Action<ChatMessageInfo>? ChatMessageUpdated;
     /// <summary>Someone else is typing (peer id, nickname).</summary>
     public event Action<ushort, string>? PeerTyping;
+    /// <summary>Room music player state updated by the host.</summary>
+    public event Action<MusicStateInfo>? MusicStateReceived;
+    /// <summary>Another peer triggered a soundboard clip.</summary>
+    public event Action<SoundboardClipPacket>? SoundboardPlayed;
+    /// <summary>Voice channels list or channel memberships changed.</summary>
+    public event Action? ChannelsChanged;
 
     public ushort LocalPeerId { get; private set; }
+    public int LocalChannelId => _localChannelId;
+
+    public IReadOnlyList<VoiceChannelInfo> GetChannels()
+    {
+        lock (_channelLock)
+            return _channels.ToList();
+    }
+
+    public Task CreateChannelAsync(string? name)
+    {
+        EnsureConnectedForChat();
+        return SendControlAsync(ControlMessage.CreateChannelCreate(name), CancellationToken.None);
+    }
+
+    public Task RenameChannelAsync(int channelId, string name)
+    {
+        EnsureConnectedForChat();
+        return SendControlAsync(ControlMessage.CreateChannelRename(channelId, name), CancellationToken.None);
+    }
+
+    public Task DeleteChannelAsync(int channelId)
+    {
+        EnsureConnectedForChat();
+        return SendControlAsync(ControlMessage.CreateChannelDelete(channelId), CancellationToken.None);
+    }
+
+    public Task JoinChannelAsync(int channelId)
+    {
+        EnsureConnectedForChat();
+        return SendControlAsync(ControlMessage.CreateChannelJoin(channelId), CancellationToken.None);
+    }
+
+    public Task MovePeerToChannelAsync(ushort targetPeerId, int channelId)
+    {
+        EnsureConnectedForChat();
+        return SendControlAsync(ControlMessage.CreateChannelMovePeer(targetPeerId, channelId), CancellationToken.None);
+    }
 
     /// <summary>Identifier of the room (server instance) we are connected to.</summary>
     public string RoomId { get; private set; } = "";
+    /// <summary>Latest app version offered by the remote host (null when hosting locally or host has no release).</summary>
+    public string? HostAppVersion { get; private set; }
+    /// <summary>Size in bytes of the LanVoice.exe update offered by the remote host.</summary>
+    public long? HostAppUpdateSize { get; private set; }
+    /// <summary>SHA-256 hex digest of the LanVoice.exe update offered by the remote host.</summary>
+    public string? HostAppUpdateSha256 { get; private set; }
     public bool IsConnected => _isConnected;
     public bool IsMuted => _isMuted;
     public bool IsDeafened => _isDeafened;
@@ -216,8 +298,9 @@ public sealed partial class VoiceClient : IAsyncDisposable
         set => _vad.ThresholdPercent = Math.Clamp(value, 0, 100);
     }
 
-    public Task ConnectLocalAsync(RoomServer server, string nickname, CancellationToken ct = default)
+    public async Task ConnectLocalAsync(RoomServer server, string nickname, CancellationToken ct = default)
     {
+        await AwaitPendingDisconnectAsync().ConfigureAwait(false);
         EnsureDisconnected();
         _intentionalDisconnect = false;
         lock (_disconnectSync)
@@ -237,6 +320,15 @@ public sealed partial class VoiceClient : IAsyncDisposable
         LocalPeerId = result.PeerId;
         _sessionToken = result.SessionToken;
         RoomId = result.RoomId;
+        HostAppVersion = null;
+        HostAppUpdateSize = null;
+        HostAppUpdateSha256 = null;
+        var selfInfo = result.Peers.FirstOrDefault(p => p.PeerId == LocalPeerId);
+        if (selfInfo != null)
+            _localNickname = selfInfo.Nickname;
+        _localChannelId = 1;
+        lock (_channelLock)
+            _channels = result.Channels?.ToList() ?? [new VoiceChannelInfo(1, "Основной", IsDefault: true)];
         _localEndpointIp = server.BindAddress.ToString();
         SyncPeerList(result.Peers);
         _isConnected = true;
@@ -249,8 +341,8 @@ public sealed partial class VoiceClient : IAsyncDisposable
             server.SendLocalControl(ControlMessage.CreateMuteState(true));
         if (!string.IsNullOrEmpty(_localAvatarBase64))
             server.SendLocalControl(ControlMessage.CreateAvatarUpdate(_localAvatarBase64));
+        ChannelsChanged?.Invoke();
         ParticipantsChanged?.Invoke();
-        return Task.CompletedTask;
     }
 
     public Task ConnectRemoteAsync(
@@ -269,6 +361,7 @@ public sealed partial class VoiceClient : IAsyncDisposable
         string? password,
         CancellationToken ct = default)
     {
+        await AwaitPendingDisconnectAsync().ConfigureAwait(false);
         EnsureDisconnected();
         _intentionalDisconnect = false;
         lock (_disconnectSync)
@@ -334,11 +427,20 @@ public sealed partial class VoiceClient : IAsyncDisposable
             {
                 _voiceGcm?.Dispose();
                 _voiceGcm = voiceGcm;
+                _s2cReplayWindow.Reset();
                 voiceGcm = null;
             }
             LocalPeerId = reply.PeerId.Value;
             _sessionToken = reply.SessionToken.Value;
             RoomId = reply.RoomId ?? "";
+            HostAppVersion = reply.AppVersion;
+            HostAppUpdateSize = reply.AppUpdateSize;
+            HostAppUpdateSha256 = reply.AppUpdateSha256;
+            if (reply.Peers?.FirstOrDefault(p => p.PeerId == LocalPeerId) is { } assignedSelf)
+                _localNickname = assignedSelf.Nickname;
+            _localChannelId = 1;
+            lock (_channelLock)
+                _channels = reply.Channels?.ToList() ?? [new VoiceChannelInfo(1, "Основной", IsDefault: true)];
             _localEndpointIp = bindAddress.ToString();
             _lastPongMs = _clock.ElapsedMilliseconds;
             Volatile.Write(ref _lastServerActivityMs, _lastPongMs);
@@ -359,6 +461,7 @@ public sealed partial class VoiceClient : IAsyncDisposable
             _udpReadTask = Task.Run(() => RemoteUdpLoopAsync(token), token);
             _keepaliveTask = Task.Run(() => RemoteKeepaliveLoopAsync(token), token);
 
+            ChannelsChanged?.Invoke();
             ParticipantsChanged?.Invoke();
         }
         catch
@@ -418,7 +521,8 @@ public sealed partial class VoiceClient : IAsyncDisposable
                 _isLocalStreaming,
                 _isLocalStreaming ? _localStreamViewers : 0,
                 _localAvatarBase64,
-                _localEndpointIp));
+                _localEndpointIp,
+                _localChannelId));
         }
 
         foreach (var peer in _remotePeers.Values.OrderBy(p => p.PeerId))
@@ -434,7 +538,8 @@ public sealed partial class VoiceClient : IAsyncDisposable
                 peer.IsStreaming,
                 peer.IsStreaming ? peer.StreamViewers : 0,
                 peer.AvatarBase64,
-                peer.EndpointIp));
+                peer.EndpointIp,
+                peer.ChannelId));
         }
 
         return list;
@@ -558,6 +663,7 @@ public sealed partial class VoiceClient : IAsyncDisposable
                 var pop = peer.Jitter.PopNext();
                 bool decoded = pop.Status switch
                 {
+                    JitterPopStatus.Frame when pop.Payload != null && pop.DriftTrimmedPayload != null => peer.DecodeDriftTrimmedFrame(pop.Payload, pop.DriftTrimmedPayload),
                     JitterPopStatus.Frame when pop.Payload != null => peer.DecodeFrame(pop.Payload),
                     JitterPopStatus.MissingWithFec when pop.NextPayloadForFec != null => peer.DecodeFecFrame(pop.NextPayloadForFec),
                     JitterPopStatus.Missing => peer.DecodePlcFrame(),
@@ -715,6 +821,41 @@ public sealed partial class VoiceClient : IAsyncDisposable
                 _rttMs = (int)Math.Max(0, _lastPongMs - msg.ClientTicksMs.Value);
                 RttUpdated?.Invoke(_rttMs);
                 break;
+
+            case ControlMessageType.MusicState when msg.MusicState != null:
+                MusicStateReceived?.Invoke(msg.MusicState);
+                break;
+
+            case ControlMessageType.SoundboardPlay when msg.Soundboard != null:
+                SoundboardPlayed?.Invoke(msg.Soundboard);
+                break;
+
+            case ControlMessageType.ChannelsUpdated:
+                if (msg.Channels != null)
+                {
+                    lock (_channelLock)
+                        _channels = msg.Channels.ToList();
+                }
+                if (msg.Peers != null)
+                {
+                    int prevLocal = _localChannelId;
+                    foreach (var p in msg.Peers)
+                    {
+                        if (p.PeerId == LocalPeerId)
+                            _localChannelId = p.ChannelId;
+                        else if (_remotePeers.TryGetValue(p.PeerId, out var remote))
+                            remote.ChannelId = p.ChannelId;
+                    }
+                    if (_localChannelId != prevLocal)
+                    {
+                        // Flush audio buffers immediately when moving to another voice channel.
+                        foreach (var r in _remotePeers.Values)
+                            r.Jitter.Reset();
+                    }
+                }
+                ChannelsChanged?.Invoke();
+                ParticipantsChanged?.Invoke();
+                break;
         }
     }
 
@@ -723,7 +864,10 @@ public sealed partial class VoiceClient : IAsyncDisposable
         foreach (var p in peers)
         {
             if (p.PeerId == LocalPeerId)
+            {
+                _localChannelId = p.ChannelId;
                 continue;
+            }
 
             UpsertRemotePeer(p);
         }
@@ -741,6 +885,7 @@ public sealed partial class VoiceClient : IAsyncDisposable
             existing.StreamViewers = p.StreamViewers;
             existing.AvatarBase64 = p.AvatarBase64;
             existing.EndpointIp = p.EndpointIp ?? existing.EndpointIp;
+            existing.ChannelId = p.ChannelId;
             return;
         }
 
@@ -753,7 +898,8 @@ public sealed partial class VoiceClient : IAsyncDisposable
             IsStreaming = p.IsStreaming,
             StreamViewers = p.StreamViewers,
             AvatarBase64 = p.AvatarBase64,
-            EndpointIp = p.EndpointIp
+            EndpointIp = p.EndpointIp,
+            ChannelId = p.ChannelId
         };
 
         if (!_remotePeers.TryAdd(p.PeerId, created))
@@ -807,7 +953,7 @@ public sealed partial class VoiceClient : IAsyncDisposable
             bool decrypted;
             lock (_voiceCipherLock)
             {
-                decrypted = _voiceGcm != null && VoicePacketCodec.TryDecrypt(res.Buffer, _voiceGcm, isServerToClient: true, out packet);
+                decrypted = _voiceGcm != null && VoicePacketCodec.TryDecrypt(res.Buffer, _voiceGcm, isServerToClient: true, _s2cReplayWindow, out packet);
             }
             if (decrypted && packet.SessionToken == _sessionToken)
             {
@@ -994,6 +1140,19 @@ public sealed partial class VoiceClient : IAsyncDisposable
             udp.Client.SendBufferSize = 256 * 1024;
         }
         catch { }
+    }
+
+    private async Task AwaitPendingDisconnectAsync()
+    {
+        Task? pending;
+        lock (_disconnectSync)
+            pending = _disconnectTask;
+
+        if (pending != null)
+        {
+            try { await pending.ConfigureAwait(false); }
+            catch { }
+        }
     }
 
     private void EnsureDisconnected()

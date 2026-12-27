@@ -26,6 +26,34 @@ public sealed class AppSettings
     public Dictionary<string, double> PeerVolumes { get; set; } = new();
     /// <summary>User's custom avatar encoded as compact 128x128 JPEG Base64.</summary>
     public string? AvatarBase64 { get; set; }
+    /// <summary>Automatically check for app updates on startup.</summary>
+    public bool AutoCheckUpdates { get; set; } = true;
+    /// <summary>Optional host folder containing versioned release subfolders (e.g. dist\LanVoice-v4.5.0).</summary>
+    public string? LocalReleasesFolder { get; set; }
+    /// <summary>Personal volume for shared room music (0..200%).</summary>
+    public double MusicVolumePercent { get; set; } = 60;
+    /// <summary>Local mute for shared room music (only affects this user).</summary>
+    public bool MusicMuted { get; set; }
+    /// <summary>Automatically lower music volume while someone is speaking.</summary>
+    public bool MusicAutoDucking { get; set; } = true;
+    /// <summary>Personal volume for soundboard clips (0..200%).</summary>
+    public double SoundboardVolumePercent { get; set; } = 100;
+    /// <summary>Local mute for soundboard clips.</summary>
+    public bool SoundboardMuted { get; set; }
+    /// <summary>Toast notification filter: All, MentionsOnly, or None.</summary>
+    public string NotificationMode { get; set; } = "All";
+    /// <summary>Do Not Disturb: suppresses toast popups and notification chimes.</summary>
+    public bool DoNotDisturb { get; set; }
+    /// <summary>Minimize to system tray when closing the window instead of exiting.</summary>
+    public bool MinimizeToTray { get; set; } = true;
+    /// <summary>Show transparent click-through overlay with speaking participants.</summary>
+    public bool OverlayEnabled { get; set; }
+    /// <summary>Global hotkey virtual-key code for toggle mute (0 = unbound).</summary>
+    public int MuteHotkey { get; set; }
+    /// <summary>Global hotkey virtual-key code for toggle deafen (0 = unbound).</summary>
+    public int DeafenHotkey { get; set; }
+    /// <summary>Capture only the selected window's process audio when sharing a window.</summary>
+    public bool ShareWindowAudioOnly { get; set; }
 }
 
 public static class AppSettingsStore

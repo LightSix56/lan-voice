@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using LanVoice.Core.Audio;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
@@ -124,13 +125,15 @@ public sealed class WasapiAudioEngine : IDisposable
     {
         private readonly Action<float[]> _pullFrame;
         private readonly SoundEffects _sfx;
+        private readonly ConcurrentQueue<float[]> _micLoopback;
         private readonly float[] _staging = new float[AudioConstants.FrameSamples];
         private int _stagingPos = AudioConstants.FrameSamples;
 
-        public VoiceMixerSampleProvider(Action<float[]> pullFrame, SoundEffects sfx)
+        public VoiceMixerSampleProvider(Action<float[]> pullFrame, SoundEffects sfx, ConcurrentQueue<float[]> micLoopback)
         {
             _pullFrame = pullFrame;
             _sfx = sfx;
+            _micLoopback = micLoopback;
             WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(AudioConstants.SampleRate, 1);
         }
 
@@ -145,6 +148,11 @@ public sealed class WasapiAudioEngine : IDisposable
                 {
                     _pullFrame(_staging);
                     _sfx.MixInto(_staging);
+                    if (_micLoopback.TryDequeue(out var loop))
+                    {
+                        for (int i = 0; i < _staging.Length && i < loop.Length; i++)
+                            _staging[i] = Math.Clamp(_staging[i] + loop[i], -0.98f, 0.98f);
+                    }
                     _stagingPos = 0;
                 }
 
@@ -166,6 +174,8 @@ public sealed class WasapiAudioEngine : IDisposable
 
     private CapturePipeline? _capturePipeline;
     private volatile bool _noiseSuppressionEnabled;
+    private volatile bool _micLoopbackTestEnabled;
+    private readonly ConcurrentQueue<float[]> _micLoopbackQueue = new();
 
     /// <summary>Notification chimes mixed into the call output.</summary>
     public SoundEffects Sfx { get; } = new();
@@ -175,6 +185,20 @@ public sealed class WasapiAudioEngine : IDisposable
     {
         get => _noiseSuppressionEnabled;
         set => _noiseSuppressionEnabled = value;
+    }
+
+    /// <summary>When true, routes the processed microphone signal (after RNNoise) back to speakers for self-testing.</summary>
+    public bool MicLoopbackTestEnabled
+    {
+        get => _micLoopbackTestEnabled;
+        set
+        {
+            _micLoopbackTestEnabled = value;
+            if (!value)
+            {
+                while (_micLoopbackQueue.TryDequeue(out _)) { }
+            }
+        }
     }
     private WasapiOut? _wasapiOut;
     private MMDevice? _outputDevice;
@@ -229,7 +253,18 @@ public sealed class WasapiAudioEngine : IDisposable
                     // A stream that stops with an error (device unplugged, format change) is reported
                     // as lost so the owner can reopen it instead of leaving the app silent.
                     CapturePipeline? created = null;
-                    created = new CapturePipeline(device, _onCaptureFrame, msg =>
+                    created = new CapturePipeline(device, frame =>
+                    {
+                        if (_micLoopbackTestEnabled)
+                        {
+                            while (_micLoopbackQueue.Count >= 4)
+                                _micLoopbackQueue.TryDequeue(out _);
+                            var copy = new float[frame.Length];
+                            frame.CopyTo(copy, 0);
+                            _micLoopbackQueue.Enqueue(copy);
+                        }
+                        _onCaptureFrame(frame);
+                    }, msg =>
                     {
                         bool isCurrent;
                         lock (_lock)
@@ -275,7 +310,7 @@ public sealed class WasapiAudioEngine : IDisposable
                     using var audioClient = device.CreateAudioClient();
                     var targetFmt = audioClient.MixFormat;
 
-                    ISampleProvider provider = new VoiceMixerSampleProvider(_onOutputPull, Sfx);
+                    ISampleProvider provider = new VoiceMixerSampleProvider(_onOutputPull, Sfx, _micLoopbackQueue);
                     if (targetFmt.SampleRate != AudioConstants.SampleRate)
                         provider = new WdlResamplingSampleProvider(provider, targetFmt.SampleRate);
 

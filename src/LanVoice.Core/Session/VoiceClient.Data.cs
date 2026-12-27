@@ -61,6 +61,24 @@ public sealed partial class VoiceClient
         return SendControlAsync(ControlMessage.CreateChatReact(messageId, emoji), CancellationToken.None);
     }
 
+    public Task TogglePinAsync(long messageId)
+    {
+        EnsureConnectedForChat();
+        return SendControlAsync(ControlMessage.CreateChatPin(messageId), CancellationToken.None);
+    }
+
+    public Task SendSoundboardClipAsync(SoundboardClipPacket clip)
+    {
+        EnsureConnectedForChat();
+        return SendControlAsync(ControlMessage.CreateSoundboardPlay(clip), CancellationToken.None);
+    }
+
+    public Task SendMusicCommandAsync(string action, string? target = null)
+    {
+        EnsureConnectedForChat();
+        return SendControlAsync(ControlMessage.CreateMusicCommand(action, target), CancellationToken.None);
+    }
+
     /// <summary>Call on every keystroke in the message box; sends at most one notice per 3 seconds.</summary>
     public Task NotifyTypingAsync()
     {
@@ -163,6 +181,183 @@ public sealed partial class VoiceClient
 
             File.Move(partPath, destinationPath, overwrite: true);
             progress?.Report(1);
+        }
+        catch
+        {
+            try { File.Delete(partPath); } catch { }
+            throw;
+        }
+    }
+
+    /// <summary>Downloads the latest LanVoice.exe directly from the connected remote host PC.</summary>
+    public async Task<string?> DownloadAppUpdateAsync(string destinationPath, IProgress<double>? progress, CancellationToken ct)
+    {
+        if (_localBridge != null)
+            throw new InvalidOperationException("Вы сами являетесь хостом комнаты.");
+
+        string? dir = Path.GetDirectoryName(destinationPath);
+        if (!string.IsNullOrEmpty(dir))
+            Directory.CreateDirectory(dir);
+
+        string partPath = destinationPath + ".part";
+        try
+        {
+            var hello = ControlMessage.CreateDataHello(DataPurpose.AppUpdate, LocalPeerId, _sessionToken);
+            var (tcp, stream, accepted) = await OpenDataConnectionAsync(hello, ct).ConfigureAwait(false);
+            using var _tcpScope = tcp;
+            await using var _streamScope = stream;
+            if (accepted.FileSize is not long size || size <= 0)
+                throw new InvalidDataException("Хост не сообщил размер файла обновления.");
+
+            var byteProgress = progress == null ? null : new Progress<long>(done => progress.Report((double)done / Math.Max(1, size)));
+            await using (var dst = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+            {
+                await RoomServer.CopyExactAsync(stream, dst, size, byteProgress, ct, DataIdleTimeout).ConfigureAwait(false);
+            }
+
+            File.Move(partPath, destinationPath, overwrite: true);
+            progress?.Report(1);
+            return accepted.AppVersion;
+        }
+        catch
+        {
+            try { File.Delete(partPath); } catch { }
+            throw;
+        }
+    }
+
+    /// <summary>Subscribes to the room's shared stereo Opus music stream until cancelled or disconnected.</summary>
+    public async Task SubscribeMusicAsync(Action<byte[]> onOpusPacket, CancellationToken ct)
+    {
+        if (_localBridge is { } bridge)
+        {
+            using var sub = bridge.SubscribeLocalMusic(onOpusPacket);
+            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var reg = ct.Register(() => tcs.TrySetResult());
+            await tcs.Task.ConfigureAwait(false);
+            return;
+        }
+
+        var hello = ControlMessage.CreateDataHello(DataPurpose.MusicSubscribe, LocalPeerId, _sessionToken);
+        var (tcp, stream, _) = await OpenDataConnectionAsync(hello, ct).ConfigureAwait(false);
+        using var _tcpScope = tcp;
+        await using var _streamScope = stream;
+        using var reg2 = ct.Register(() => { try { tcp.Dispose(); } catch { } });
+
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                var frame = await BinaryFraming.ReadFrameAsync(stream, ct).ConfigureAwait(false);
+                if (frame == null)
+                    break;
+                if (frame.Length > 1 && frame[0] == (byte)MediaFrameKind.Audio)
+                    onOpusPacket(frame.AsSpan(1).ToArray());
+            }
+        }
+        catch (Exception ex) when (ct.IsCancellationRequested && ex is IOException or ObjectDisposedException or SocketException)
+        {
+            throw new OperationCanceledException(ct);
+        }
+        catch (IOException)
+        {
+        }
+    }
+
+    /// <summary>Uploads a local audio file to the room host's shared music queue.</summary>
+    public async Task UploadMusicFileAsync(string path, IProgress<double>? progress, CancellationToken ct)
+    {
+        var info = new FileInfo(path);
+        if (!info.Exists)
+            throw new FileNotFoundException("Аудиофайл не найден.", path);
+        if (info.Length > 50L * 1024 * 1024)
+            throw new InvalidOperationException("Аудиофайл слишком большой (максимум 50 МБ).");
+
+        var hello = ControlMessage.CreateDataHello(DataPurpose.MusicUpload, LocalPeerId, _sessionToken, fileName: info.Name, fileSize: info.Length);
+        var (tcp, stream, _) = await OpenDataConnectionAsync(hello, ct).ConfigureAwait(false);
+        using var _tcpScope = tcp;
+        await using var _streamScope = stream;
+
+        long total = Math.Max(1, info.Length);
+        var byteProgress = progress == null ? null : new Progress<long>(done => progress.Report((double)done / total));
+        await using (var src = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 81920, useAsync: true))
+        {
+            await RoomServer.CopyExactAsync(src, stream, info.Length, byteProgress, ct, DataIdleTimeout).ConfigureAwait(false);
+        }
+        await stream.FlushAsync(ct).ConfigureAwait(false);
+
+        using var replyTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        replyTimeout.CancelAfter(TimeSpan.FromSeconds(30));
+        var reply = await ControlFraming.ReadAsync(stream, replyTimeout.Token).ConfigureAwait(false);
+        if (reply?.Type == ControlMessageType.DataRejected)
+            throw new InvalidOperationException(reply.Reason ?? "Хост отклонил аудиофайл.");
+        if (reply?.Type != ControlMessageType.UploadComplete)
+            throw new IOException("Хост не подтвердил загрузку трека.");
+        progress?.Report(1);
+    }
+
+    /// <summary>Pre-join check: asks a host PC for its latest available LanVoice release version without joining the room.</summary>
+    public static async Task<(string Version, long FileSize, string? Sha256)?> ProbeHostUpdateAsync(
+        IPAddress bindAddress, IPAddress hostAddress, int port, string? password, CancellationToken ct)
+    {
+        using var tcp = BindTcpClient(bindAddress);
+        tcp.NoDelay = true;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(5));
+
+        await tcp.ConnectAsync(hostAddress, port, timeout.Token).ConfigureAwait(false);
+        await using var rawStream = tcp.GetStream();
+        await using var secureStream = await SecureTransport.HandshakeClientAsync(rawStream, password, timeout.Token).ConfigureAwait(false);
+
+        var hello = ControlMessage.CreateDataHello(DataPurpose.AppUpdateCheck, peerId: 0, sessionToken: 0);
+        await ControlFraming.WriteAsync(secureStream, hello, timeout.Token).ConfigureAwait(false);
+        var reply = await ControlFraming.ReadAsync(secureStream, timeout.Token).ConfigureAwait(false);
+        if (reply?.Type == ControlMessageType.DataAccepted && !string.IsNullOrWhiteSpace(reply.AppVersion) && reply.FileSize is long sz && sz > 0)
+            return (reply.AppVersion, sz, reply.AppUpdateSha256);
+        return null;
+    }
+
+    /// <summary>Pre-join download: downloads LanVoice.exe directly from a host PC using the room password.</summary>
+    public static async Task<string?> DownloadHostUpdateDirectAsync(
+        IPAddress bindAddress, IPAddress hostAddress, int port, string? password,
+        string destinationPath, IProgress<double>? progress, CancellationToken ct)
+    {
+        string? dir = Path.GetDirectoryName(destinationPath);
+        if (!string.IsNullOrEmpty(dir))
+            Directory.CreateDirectory(dir);
+
+        string partPath = destinationPath + ".part";
+        try
+        {
+            using var tcp = BindTcpClient(bindAddress);
+            tcp.NoDelay = true;
+            RoomServer.ConfigureTcpKeepAlive(tcp);
+            using var connectTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            connectTimeout.CancelAfter(DataConnectTimeout);
+
+            await tcp.ConnectAsync(hostAddress, port, connectTimeout.Token).ConfigureAwait(false);
+            await using var rawStream = tcp.GetStream();
+            await using var secureStream = await SecureTransport.HandshakeClientAsync(rawStream, password, connectTimeout.Token).ConfigureAwait(false);
+
+            var hello = ControlMessage.CreateDataHello(DataPurpose.AppUpdate, peerId: 0, sessionToken: 0);
+            await ControlFraming.WriteAsync(secureStream, hello, connectTimeout.Token).ConfigureAwait(false);
+            var accepted = await ControlFraming.ReadAsync(secureStream, connectTimeout.Token).ConfigureAwait(false);
+            if (accepted == null)
+                throw new IOException("Хост закрыл соединение.");
+            if (accepted.Type == ControlMessageType.DataRejected)
+                throw new InvalidOperationException(accepted.Reason ?? "Хост отклонил загрузку обновления.");
+            if (accepted.Type != ControlMessageType.DataAccepted || accepted.FileSize is not long size || size <= 0)
+                throw new InvalidDataException("Хост не сообщил размер файла обновления.");
+
+            var byteProgress = progress == null ? null : new Progress<long>(done => progress.Report((double)done / Math.Max(1, size)));
+            await using (var dst = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+            {
+                await RoomServer.CopyExactAsync(secureStream, dst, size, byteProgress, ct, DataIdleTimeout).ConfigureAwait(false);
+            }
+
+            File.Move(partPath, destinationPath, overwrite: true);
+            progress?.Report(1);
+            return accepted.AppVersion;
         }
         catch
         {
@@ -387,7 +582,12 @@ public sealed partial class VoiceClient
             {
                 // Network failure or cancellation: the share is over.
             }
-            End();
+            finally
+            {
+                End();
+                _queue.Dispose();
+                try { _cts.Dispose(); } catch { }
+            }
         }
 
         private void End()

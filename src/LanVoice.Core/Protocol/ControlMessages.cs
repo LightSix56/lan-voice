@@ -42,7 +42,21 @@ public enum ControlMessageType
 
     // Avatars (control channel)
     AvatarUpdate,
-    PeerAvatarChanged
+    PeerAvatarChanged,
+
+    // v5: Pinned messages, soundboard, shared room music
+    ChatPin,
+    SoundboardPlay,
+    MusicCommand,
+    MusicState,
+
+    // v5.2: Multiple voice channels (Discord-style)
+    ChannelCreate,
+    ChannelRename,
+    ChannelDelete,
+    ChannelJoin,
+    ChannelMovePeer,
+    ChannelsUpdated
 }
 
 public enum DataPurpose
@@ -50,7 +64,11 @@ public enum DataPurpose
     Upload,
     Download,
     StreamPublish,
-    StreamSubscribe
+    StreamSubscribe,
+    AppUpdate,
+    AppUpdateCheck,
+    MusicSubscribe,
+    MusicUpload
 }
 
 public sealed record PeerInfo(
@@ -61,7 +79,13 @@ public sealed record PeerInfo(
     bool IsStreaming = false,
     int StreamViewers = 0,
     string? AvatarBase64 = null,
-    string? EndpointIp = null);
+    string? EndpointIp = null,
+    int ChannelId = 1);
+
+public sealed record VoiceChannelInfo(
+    int ChannelId,
+    string Name,
+    bool IsDefault = false);
 
 public sealed record ChatAttachment(string FileId, string FileName, long FileSize, bool IsImage, bool IsSticker = false);
 
@@ -77,7 +101,31 @@ public sealed record ChatMessageInfo(
     long? ReplyToId = null,
     bool IsEdited = false,
     bool IsDeleted = false,
-    List<ChatReaction>? Reactions = null);
+    List<ChatReaction>? Reactions = null,
+    bool IsPinned = false);
+
+public sealed record MusicTrackInfo(
+    string TrackId,
+    string Title,
+    string AddedBy,
+    double DurationSeconds,
+    string? SourceUrl = null);
+
+public sealed record MusicStateInfo(
+    bool IsPlaying,
+    bool IsPaused,
+    MusicTrackInfo? CurrentTrack,
+    double PositionSeconds,
+    List<MusicTrackInfo> Queue,
+    bool IsWaveEnabled = false,
+    bool IsLiveWindowCapture = false);
+
+public sealed record SoundboardClipPacket(
+    string ClipName,
+    string FromNickname,
+    ushort FromPeerId,
+    string AudioBase64,
+    string Format);
 
 public sealed record ControlMessage(
     ControlMessageType Type,
@@ -105,7 +153,18 @@ public sealed record ControlMessage(
     int? ViewerCount = null,
     string? RoomId = null,
     string? VoiceKey = null,
-    string? AvatarBase64 = null)
+    string? AvatarBase64 = null,
+    string? AppVersion = null,
+    long? AppUpdateSize = null,
+    string? AppUpdateSha256 = null,
+    bool? IsPinned = null,
+    string? MusicAction = null,
+    string? MusicTarget = null,
+    MusicStateInfo? MusicState = null,
+    SoundboardClipPacket? Soundboard = null,
+    int? ChannelId = null,
+    string? ChannelName = null,
+    List<VoiceChannelInfo>? Channels = null)
 {
     public static ControlMessage CreateJoinRequest(string nickname, string? avatarBase64 = null) =>
         new(ControlMessageType.JoinRequest, ProtocolVersion: AudioConstants.ProtocolVersion, Nickname: nickname, AvatarBase64: avatarBase64);
@@ -116,8 +175,8 @@ public sealed record ControlMessage(
     public static ControlMessage CreatePeerAvatarChanged(ushort peerId, string? avatarBase64) =>
         new(ControlMessageType.PeerAvatarChanged, PeerId: peerId, AvatarBase64: avatarBase64 ?? string.Empty);
 
-    public static ControlMessage CreateJoinAccepted(ushort peerId, uint sessionToken, List<PeerInfo> peers, string? roomId = null, string? voiceKey = null) =>
-        new(ControlMessageType.JoinAccepted, PeerId: peerId, SessionToken: sessionToken, Peers: peers, RoomId: roomId, VoiceKey: voiceKey);
+    public static ControlMessage CreateJoinAccepted(ushort peerId, uint sessionToken, List<PeerInfo> peers, string? roomId = null, string? voiceKey = null, string? appVersion = null, long? appUpdateSize = null, List<VoiceChannelInfo>? channels = null, string? appUpdateSha256 = null) =>
+        new(ControlMessageType.JoinAccepted, PeerId: peerId, SessionToken: sessionToken, Peers: peers, RoomId: roomId, VoiceKey: voiceKey, AppVersion: appVersion, AppUpdateSize: appUpdateSize, AppUpdateSha256: appUpdateSha256, Channels: channels);
 
     public static ControlMessage CreateJoinRejected(string reason) =>
         new(ControlMessageType.JoinRejected, Reason: reason);
@@ -194,14 +253,44 @@ public sealed record ControlMessage(
             IsSticker: isSticker ? true : null,
             ReplyToId: replyToId);
 
-    public static ControlMessage CreateDataAccepted(string? fileId = null, long? fileSize = null) =>
-        new(ControlMessageType.DataAccepted, FileId: fileId, FileSize: fileSize);
+    public static ControlMessage CreateDataAccepted(string? fileId = null, long? fileSize = null, string? appVersion = null, string? appUpdateSha256 = null) =>
+        new(ControlMessageType.DataAccepted, FileId: fileId, FileSize: fileSize, AppVersion: appVersion, AppUpdateSha256: appUpdateSha256);
 
     public static ControlMessage CreateDataRejected(string reason) =>
         new(ControlMessageType.DataRejected, Reason: reason);
 
     public static ControlMessage CreateUploadComplete(string fileId) =>
         new(ControlMessageType.UploadComplete, FileId: fileId);
+
+    public static ControlMessage CreateChatPin(long messageId) =>
+        new(ControlMessageType.ChatPin, MessageId: messageId);
+
+    public static ControlMessage CreateSoundboardPlay(SoundboardClipPacket clip) =>
+        new(ControlMessageType.SoundboardPlay, Soundboard: clip);
+
+    public static ControlMessage CreateMusicCommand(string action, string? target = null) =>
+        new(ControlMessageType.MusicCommand, MusicAction: action, MusicTarget: target);
+
+    public static ControlMessage CreateMusicState(MusicStateInfo state) =>
+        new(ControlMessageType.MusicState, MusicState: state);
+
+    public static ControlMessage CreateChannelCreate(string? name) =>
+        new(ControlMessageType.ChannelCreate, ChannelName: name);
+
+    public static ControlMessage CreateChannelRename(int channelId, string name) =>
+        new(ControlMessageType.ChannelRename, ChannelId: channelId, ChannelName: name);
+
+    public static ControlMessage CreateChannelDelete(int channelId) =>
+        new(ControlMessageType.ChannelDelete, ChannelId: channelId);
+
+    public static ControlMessage CreateChannelJoin(int channelId) =>
+        new(ControlMessageType.ChannelJoin, ChannelId: channelId);
+
+    public static ControlMessage CreateChannelMovePeer(ushort targetPeerId, int channelId) =>
+        new(ControlMessageType.ChannelMovePeer, TargetPeerId: targetPeerId, ChannelId: channelId);
+
+    public static ControlMessage CreateChannelsUpdated(List<VoiceChannelInfo> channels, List<PeerInfo> peers) =>
+        new(ControlMessageType.ChannelsUpdated, Channels: channels, Peers: peers);
 }
 
 public static class ControlFraming

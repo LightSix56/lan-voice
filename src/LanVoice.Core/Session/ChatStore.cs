@@ -15,9 +15,14 @@ public sealed class ChatStore
     private readonly object _sync = new();
     private readonly LinkedList<ChatMessageInfo> _order = new();
     private readonly Dictionary<long, LinkedListNode<ChatMessageInfo>> _byId = new();
+    private readonly Action<ChatAttachment>? _onAttachmentEvicted;
     private long _nextId;
 
-    public ChatStore(int capacity = 100) => Capacity = Math.Max(1, capacity);
+    public ChatStore(int capacity = 100, Action<ChatAttachment>? onAttachmentEvicted = null)
+    {
+        Capacity = Math.Max(1, capacity);
+        _onAttachmentEvicted = onAttachmentEvicted;
+    }
 
     public int Capacity { get; }
 
@@ -39,10 +44,12 @@ public sealed class ChatStore
         if (cleaned.Length == 0 && attachment == null)
             return null;
 
+        List<ChatAttachment>? evicted = null;
+        ChatMessageInfo info;
         lock (_sync)
         {
             long? reply = replyToId is long r && _byId.ContainsKey(r) ? r : null;
-            var info = new ChatMessageInfo(
+            info = new ChatMessageInfo(
                 ++_nextId,
                 fromPeerId,
                 nickname,
@@ -54,11 +61,23 @@ public sealed class ChatStore
             _byId[info.MessageId] = _order.AddLast(info);
             while (_order.Count > Capacity)
             {
-                _byId.Remove(_order.First!.Value.MessageId);
+                var oldest = _order.First!.Value;
+                _byId.Remove(oldest.MessageId);
                 _order.RemoveFirst();
+                if (oldest.Attachment != null && _onAttachmentEvicted != null)
+                {
+                    evicted ??= [];
+                    evicted.Add(oldest.Attachment);
+                }
             }
-            return info;
         }
+
+        if (evicted != null && _onAttachmentEvicted != null)
+        {
+            foreach (var att in evicted)
+                _onAttachmentEvicted(att);
+        }
+        return info;
     }
 
     /// <summary>Only the author may edit; attachment-only messages may get a caption.</summary>
@@ -82,6 +101,8 @@ public sealed class ChatStore
     /// <summary>The author or the host (moderator) may delete. Returns a tombstone with IsDeleted = true.</summary>
     public ChatMessageInfo? Delete(ushort peerId, bool isHost, long messageId)
     {
+        ChatAttachment? deletedAttachment;
+        ChatMessageInfo tombstone;
         lock (_sync)
         {
             if (!_byId.TryGetValue(messageId, out var node))
@@ -89,11 +110,15 @@ public sealed class ChatStore
             if (node.Value.FromPeerId != peerId && !isHost)
                 return null;
 
-            var tombstone = node.Value with { Text = "", Attachment = null, Reactions = null, IsDeleted = true };
+            deletedAttachment = node.Value.Attachment;
+            tombstone = node.Value with { Text = "", Attachment = null, Reactions = null, IsDeleted = true };
             _order.Remove(node);
             _byId.Remove(messageId);
-            return tombstone;
         }
+
+        if (deletedAttachment != null)
+            _onAttachmentEvicted?.Invoke(deletedAttachment);
+        return tombstone;
     }
 
     /// <summary>Adds the reaction if the peer has not reacted with this emoji yet, removes it otherwise.</summary>
@@ -127,6 +152,21 @@ public sealed class ChatStore
             }
 
             node.Value = node.Value with { Reactions = reactions.Count == 0 ? null : reactions };
+            return node.Value;
+        }
+    }
+
+    /// <summary>The host or message author may pin or unpin a message.</summary>
+    public ChatMessageInfo? TogglePin(ushort peerId, bool isHost, long messageId)
+    {
+        lock (_sync)
+        {
+            if (!_byId.TryGetValue(messageId, out var node))
+                return null;
+            if (node.Value.FromPeerId != peerId && !isHost)
+                return null;
+
+            node.Value = node.Value with { IsPinned = !node.Value.IsPinned };
             return node.Value;
         }
     }

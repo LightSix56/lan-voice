@@ -14,8 +14,8 @@ namespace LanVoice.App.Controls;
 /// </summary>
 public static class AnimatedImage
 {
-    private const long MaxAnimationPixels = 24_000_000; // ~96 MB of decoded frames at most
-    private const int MaxDecodeWidth = 900;
+    private const long MaxAnimationPixels = 6_000_000; // ~24 MB max per GIF to keep RAM low
+    private const int MaxDecodeWidth = 640;
 
     public static readonly DependencyProperty PathProperty = DependencyProperty.RegisterAttached(
         "Path", typeof(string), typeof(AnimatedImage), new PropertyMetadata(null, OnPathChanged));

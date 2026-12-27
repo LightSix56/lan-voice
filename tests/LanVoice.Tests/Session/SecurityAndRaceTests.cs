@@ -453,4 +453,91 @@ public class SecurityAndRaceTests
 
         Assert.Equal("bmV3X2F2YXRhcg==", host.GetParticipants().Single(p => p.Nickname == "Guest").AvatarBase64);
     }
+
+    [Fact]
+    public async Task VoiceReplayWindow_ServerDropsReplayedUdpPackets()
+    {
+        await using var server = new RoomServer(IPAddress.Loopback, port: 0);
+        await server.StartAsync();
+        var serverEp = new IPEndPoint(IPAddress.Loopback, server.BoundPort);
+
+        var (sTcp, sUdp, senderId, senderToken, senderGcm) = await JoinRawAsync(server, "Sender");
+        var (rTcp, rUdp, _, _, receiverGcm) = await JoinRawAsync(server, "Receiver");
+        using var _1 = sTcp;
+        using var _2 = sUdp;
+        using var _3 = senderGcm;
+        using var _4 = rTcp;
+        using var _5 = rUdp;
+        using var _6 = receiverGcm;
+
+        await DrainAsync(rUdp, 100);
+
+        byte[] payload = [0xAA, 0xBB, 0xCC, 0xDD];
+        byte[] packet = new byte[AudioConstants.EncryptedVoiceOverheadBytes + payload.Length];
+        VoicePacketCodec.WriteEncrypted(packet, senderGcm, isServerToClient: false, senderId, senderToken, sequence: 10, timestampSamples: 9600, packetNonce: 10, payload);
+
+        // Send the exact same encrypted UDP datagram twice.
+        await sUdp.SendAsync(packet, serverEp);
+        await Task.Delay(30);
+        await sUdp.SendAsync(packet, serverEp);
+
+        int forwarded = await DrainAsync(rUdp, 200);
+        Assert.Equal(1, forwarded);
+    }
+
+    [Fact]
+    public async Task RoomServer_FreesStoredBytes_OnDeleteAndMusicRelease_AndDeduplicatesNicknames()
+    {
+        string work = Path.Combine(Path.GetTempPath(), "lv-quota-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(work);
+        try
+        {
+            await using var server = new RoomServer(IPAddress.Loopback, port: 0);
+            var uploadedMusicPathTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            server.MusicFileUploaded += (_, _, _, savedPath) => uploadedMusicPathTcs.TrySetResult(savedPath);
+            await server.StartAsync();
+
+            await using var host = new VoiceClient();
+            var chatMsgTcs = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+            host.ChatMessageReceived += m => { if (m.Attachment != null) chatMsgTcs.TrySetResult(m.MessageId); };
+            await host.ConnectLocalAsync(server, "Алекс");
+
+            // Duplicate nickname deduplication.
+            await using var guest1 = new VoiceClient();
+            await guest1.ConnectRemoteAsync(IPAddress.Loopback, IPAddress.Loopback, server.BoundPort, "Алекс");
+            var deadline = DateTime.UtcNow.AddSeconds(2);
+            while (DateTime.UtcNow < deadline && !host.GetParticipants().Any(p => p.Nickname == "Алекс (2)"))
+                await Task.Delay(25);
+            Assert.Contains(host.GetParticipants(), p => p.Nickname == "Алекс (2)");
+
+            // Chat file upload -> delete frees StoredBytes.
+            string sampleFile = Path.Combine(work, "note.txt");
+            await File.WriteAllBytesAsync(sampleFile, new byte[4096]);
+            await guest1.UploadFileAsync(sampleFile, "file", null, CancellationToken.None);
+            long msgId = await chatMsgTcs.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal(4096, server.StoredBytes);
+
+            await host.DeleteChatAsync(msgId);
+            deadline = DateTime.UtcNow.AddSeconds(2);
+            while (DateTime.UtcNow < deadline && server.StoredBytes > 0)
+                await Task.Delay(25);
+            Assert.Equal(0, server.StoredBytes);
+
+            // Music upload -> ReleaseUploadedMusicFile deletes file and frees StoredBytes.
+            string sampleMusic = Path.Combine(work, "track.mp3");
+            await File.WriteAllBytesAsync(sampleMusic, new byte[8192]);
+            await guest1.UploadMusicFileAsync(sampleMusic, null, CancellationToken.None);
+            string savedMusicPath = await uploadedMusicPathTcs.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.True(File.Exists(savedMusicPath));
+            Assert.Equal(8192, server.StoredBytes);
+
+            server.ReleaseUploadedMusicFile(savedMusicPath);
+            Assert.Equal(0, server.StoredBytes);
+            Assert.False(File.Exists(savedMusicPath));
+        }
+        finally
+        {
+            try { Directory.Delete(work, recursive: true); } catch { }
+        }
+    }
 }

@@ -177,4 +177,55 @@ public class SecureTransportTests
         Assert.Equal('-', p1[9]);
         Assert.NotEqual(p1, p2);
     }
+
+    [Fact]
+    public async Task Spake2_ServerChallenge_HasNoServerProofOracle_AndWrongPasswordCountsInRateLimiter()
+    {
+        // 1. Verify ServerChallenge wire format has no serverProof (1 status + 65 point Y + 16 serverNonce + 16 salt = 98 bytes).
+        {
+            var (clientRaw, serverRaw) = CreateBidirectionalPipe();
+            using var _c = clientRaw;
+            using var _s = serverRaw;
+
+            byte[] salt = SecureTransport.GenerateSalt();
+            byte[] psk = SecureTransport.DeriveRoomPsk("secret", salt);
+            var serverTask = SecureTransport.HandshakeServerAsync(serverRaw, salt, psk, IPAddress.Parse("203.0.113.1"), null, default);
+
+            byte[] clientInit = new byte[4 + 16];
+            Encoding.ASCII.GetBytes("LV5\0", clientInit);
+            RandomNumberGenerator.Fill(clientInit.AsSpan(4, 16));
+            await clientRaw.WriteAsync(clientInit);
+            await clientRaw.FlushAsync();
+
+            byte[] challenge = new byte[1 + 65 + 16 + 16];
+            await clientRaw.ReadExactlyAsync(challenge);
+            Assert.Equal(0x00, challenge[0]); // StatusOk
+            Assert.Equal(0x04, challenge[1]); // uncompressed P-256 point Y
+            Assert.Equal(salt, challenge.AsSpan(1 + 65 + 16, 16).ToArray());
+
+            // Closing the client now before sending ClientFinish must abort the server cleanly without any serverProof.
+            clientRaw.Dispose();
+            Assert.Null(await serverTask);
+        }
+
+        // 2. Verify wrong password is immediately recorded in AuthRateLimiter.
+        {
+            var (clientRaw, serverRaw) = CreateBidirectionalPipe();
+            using var _c = clientRaw;
+            using var _s = serverRaw;
+
+            byte[] salt = SecureTransport.GenerateSalt();
+            byte[] psk = SecureTransport.DeriveRoomPsk("real-pass", salt);
+            var limiter = new AuthRateLimiter(maxFailures: 1, ignoreLoopback: false);
+            var attackerIp = IPAddress.Parse("203.0.113.99");
+
+            Assert.False(limiter.IsBlocked(attackerIp));
+            var serverTask = SecureTransport.HandshakeServerAsync(serverRaw, salt, psk, attackerIp, limiter, default);
+            await Assert.ThrowsAsync<AuthenticationException>(() =>
+                SecureTransport.HandshakeClientAsync(clientRaw, "guessed-pass", default));
+            clientRaw.Dispose();
+            Assert.Null(await serverTask);
+            Assert.True(limiter.IsBlocked(attackerIp));
+        }
+    }
 }

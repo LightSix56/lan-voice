@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Threading.Channels;
 using LanVoice.Core.Audio;
 using LanVoice.Core.Protocol;
+using LanVoice.Core.Updates;
 
 namespace LanVoice.Core.Session;
 
@@ -31,9 +32,19 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
         public bool IsMuted { get; set; }
         public string? AvatarBase64 { get; set; }
         public string? EndpointIp { get; init; }
+        public volatile int ChannelId = 1;
         public volatile bool IsStreaming;
         public volatile int StreamViewers;
         public DateTime LastTypingUtc { get; set; } = DateTime.MinValue;
+        private long _lastSoundboardMs = -10_000;
+        public bool TryAcquireSoundboardSlot(long minIntervalMs = 750)
+        {
+            long now = Environment.TickCount64;
+            long prev = Volatile.Read(ref _lastSoundboardMs);
+            if (now - prev < minIntervalMs)
+                return false;
+            return Interlocked.CompareExchange(ref _lastSoundboardMs, now, prev) == prev;
+        }
         public TcpClient? Tcp { get; init; }
         public Stream? Stream { get; init; }
         public Channel<ControlMessage>? Outbound { get; init; }
@@ -46,6 +57,7 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
         public Action<VoicePacket>? LocalVoiceSink { get; init; }
         public ConcurrentDictionary<TcpClient, byte> DataConnections { get; } = new();
         public AesGcm? VoiceGcm { get; init; }
+        public VoiceReplayWindow ReplayWindow { get; } = new();
         public object VoiceCipherLock { get; } = new();
         private bool _voiceDisposed;
         private uint _s2cVoiceNonce;
@@ -59,7 +71,7 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
             {
                 if (_voiceDisposed || VoiceGcm == null)
                     return false;
-                return VoicePacketCodec.TryDecrypt(datagram, VoiceGcm, isServerToClient: false, out packet);
+                return VoicePacketCodec.TryDecrypt(datagram, VoiceGcm, isServerToClient: false, ReplayWindow, out packet);
             }
         }
 
@@ -90,7 +102,7 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
             }
         }
 
-        public PeerInfo ToPeerInfo() => new(PeerId, Nickname, IsHost, IsMuted, IsStreaming, IsStreaming ? StreamViewers : 0, AvatarBase64, EndpointIp);
+        public PeerInfo ToPeerInfo() => new(PeerId, Nickname, IsHost, IsMuted, IsStreaming, IsStreaming ? StreamViewers : 0, AvatarBase64, EndpointIp, ChannelId);
     }
 
     private readonly IPAddress _bindAddress;
@@ -101,10 +113,13 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
     private readonly AuthRateLimiter _rateLimiter = new();
     private readonly ConcurrentDictionary<ushort, ConnectedPeer> _peers = new();
     private readonly object _idLock = new();
+    private readonly List<VoiceChannelInfo> _channels = [new VoiceChannelInfo(1, "Основной", IsDefault: true)];
+    private int _nextChannelId = 2;
+    public const int MaxChannels = 16;
     private ushort _nextPeerId = 2;
     private int _pendingHandshakes;
 
-    private readonly ChatStore _chat = new(ChatHistorySize);
+    private readonly ChatStore _chat;
 
     private TcpListener? _tcpListener;
     private UdpClient? _udpClient;
@@ -121,6 +136,7 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
         _roomSalt = SecureTransport.GenerateSalt();
         _roomPsk = SecureTransport.DeriveRoomPsk(_password, _roomSalt);
         _storageDirectory = storageDirectory ?? Path.Combine(Path.GetTempPath(), "LanVoice", "room-" + Guid.NewGuid().ToString("N"));
+        _chat = new ChatStore(ChatHistorySize, att => ReleaseStoredFile(att.FileId));
     }
 
     public IPAddress BindAddress => _bindAddress;
@@ -130,6 +146,23 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
     /// <summary>Unique per server instance: lets clients tell a restarted room from a short network drop.</summary>
     public string RoomId { get; } = Guid.NewGuid().ToString("N");
     public int BoundPort { get; private set; }
+
+    /// <summary>Optional provider returning the latest LanVoice.exe available on this host PC for peers to download.</summary>
+    public Func<LocalReleaseInfo?>? ReleaseProvider { get; set; }
+
+    /// <summary>Raised when any peer (including host) sends a music player command (peerId, nickname, action, target).</summary>
+    public event Action<ushort, string, string, string?>? MusicCommandReceived;
+
+    /// <summary>Raised when a remote peer uploads an audio file to the music queue (peerId, nickname, fileName, savedPath).</summary>
+    public event Action<ushort, string, string, string>? MusicFileUploaded;
+
+    private volatile MusicStateInfo? _lastMusicState;
+
+    public Task BroadcastMusicStateAsync(MusicStateInfo state)
+    {
+        _lastMusicState = state;
+        return BroadcastControlAsync(ControlMessage.CreateMusicState(state), excludePeerId: 0);
+    }
 
     public Task StartAsync(CancellationToken ct = default)
     {
@@ -220,20 +253,27 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
     public LocalJoinResult JoinLocal(string nickname, Action<ControlMessage> onControlMessage, Action<VoicePacket> onVoicePacket)
     {
         uint sessionToken = GenerateToken();
-        var hostPeer = new ConnectedPeer
+        ConnectedPeer hostPeer;
+        List<VoiceChannelInfo> channels;
+        lock (_idLock)
         {
-            PeerId = 1,
-            SessionToken = sessionToken,
-            Nickname = NormalizeNickname(nickname, "Хост"),
-            IsHost = true,
-            EndpointIp = _bindAddress.ToString(),
-            LocalControlSink = onControlMessage,
-            LocalVoiceSink = onVoicePacket
-        };
+            string uniqueNick = AllocateUniqueNicknameLocked(nickname, "Хост", excludePeerId: 1);
+            hostPeer = new ConnectedPeer
+            {
+                PeerId = 1,
+                SessionToken = sessionToken,
+                Nickname = uniqueNick,
+                IsHost = true,
+                EndpointIp = _bindAddress.ToString(),
+                LocalControlSink = onControlMessage,
+                LocalVoiceSink = onVoicePacket
+            };
+            _peers[1] = hostPeer;
+            channels = _channels.ToList();
+        }
 
-        _peers[1] = hostPeer;
         var list = _peers.Values.Select(p => p.ToPeerInfo()).ToList();
-        return new LocalJoinResult(1, sessionToken, list, RoomId, SnapshotChatHistory().ToList());
+        return new LocalJoinResult(1, sessionToken, list, RoomId, SnapshotChatHistory().ToList(), channels);
     }
 
     public void SendLocalControl(ControlMessage message)
@@ -244,6 +284,11 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
         if (IsChatCommand(message.Type))
         {
             _ = HandleChatCommandAsync(hostPeer, message);
+            return;
+        }
+        if (IsChannelCommand(message.Type))
+        {
+            _ = HandleChannelCommandAsync(hostPeer, message);
             return;
         }
 
@@ -257,6 +302,14 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
             case ControlMessageType.AvatarUpdate:
                 hostPeer.AvatarBase64 = NormalizeAvatar(message.AvatarBase64);
                 _ = BroadcastControlAsync(ControlMessage.CreatePeerAvatarChanged(1, hostPeer.AvatarBase64), excludePeerId: 1);
+                break;
+
+            case ControlMessageType.SoundboardPlay when message.Soundboard is { } clip:
+                _ = HandleSoundboardAsync(hostPeer, clip);
+                break;
+
+            case ControlMessageType.MusicCommand when !string.IsNullOrWhiteSpace(message.MusicAction):
+                MusicCommandReceived?.Invoke(1, hostPeer.Nickname, message.MusicAction!, message.MusicTarget);
                 break;
 
             case ControlMessageType.Leave:
@@ -371,7 +424,7 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
                     {
                         PeerId = newId,
                         SessionToken = GenerateToken(),
-                        Nickname = NormalizeNickname(first.Nickname, $"Участник {newId}"),
+                        Nickname = AllocateUniqueNicknameLocked(first.Nickname, $"Участник {newId}", excludePeerId: newId),
                         IsHost = false,
                         AvatarBase64 = NormalizeAvatar(first.AvatarBase64),
                         EndpointIp = remoteIp?.ToString(),
@@ -385,9 +438,19 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
                         .OrderBy(p => p.PeerId)
                         .Select(p => p.ToPeerInfo())
                         .ToList();
-                    outbound.Writer.TryWrite(ControlMessage.CreateJoinAccepted(peer.PeerId, peer.SessionToken, allPeers, RoomId, voiceKeyBase64));
+                    var localRelease = ReleaseProvider?.Invoke();
+                    string? releaseSha256 = localRelease == null
+                        ? null
+                        : (localRelease.Sha256 ?? ReleaseScanner.ComputeFileSha256Hex(localRelease.FilePath));
+                    var channelsSnapshot = _channels.ToList();
+                    outbound.Writer.TryWrite(ControlMessage.CreateJoinAccepted(
+                        peer.PeerId, peer.SessionToken, allPeers, RoomId, voiceKeyBase64,
+                        appVersion: localRelease?.Version, appUpdateSize: localRelease?.FileSize,
+                        channels: channelsSnapshot, appUpdateSha256: releaseSha256));
                     foreach (var chat in SnapshotChatHistory())
                         outbound.Writer.TryWrite(ControlMessage.CreateChatMessage(chat));
+                    if (_lastMusicState is { } musicState)
+                        outbound.Writer.TryWrite(ControlMessage.CreateMusicState(musicState));
 
                     _peers[newId] = peer;
                     peer.WriterTask = Task.Run(() => PeerWriteLoopAsync(peer, ct), ct);
@@ -428,6 +491,18 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
 
                     case var t when IsChatCommand(t):
                         await HandleChatCommandAsync(peer, msg).ConfigureAwait(false);
+                        break;
+
+                    case var t when IsChannelCommand(t):
+                        await HandleChannelCommandAsync(peer, msg).ConfigureAwait(false);
+                        break;
+
+                    case ControlMessageType.SoundboardPlay when msg.Soundboard is { } clip:
+                        await HandleSoundboardAsync(peer, clip).ConfigureAwait(false);
+                        break;
+
+                    case ControlMessageType.MusicCommand when !string.IsNullOrWhiteSpace(msg.MusicAction):
+                        MusicCommandReceived?.Invoke(peer.PeerId, peer.Nickname, msg.MusicAction!, msg.MusicTarget);
                         break;
 
                     case ControlMessageType.Leave:
@@ -478,7 +553,7 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
 
     private static bool IsChatCommand(ControlMessageType type) => type is
         ControlMessageType.ChatSend or ControlMessageType.ChatEdit or ControlMessageType.ChatDelete or
-        ControlMessageType.ChatReact or ControlMessageType.Typing;
+        ControlMessageType.ChatReact or ControlMessageType.ChatPin or ControlMessageType.Typing;
 
     private async Task<ChatMessageInfo?> PostChatAsync(ConnectedPeer from, string? text, ChatAttachment? attachment, long? replyToId = null)
     {
@@ -512,6 +587,10 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
                 updated = _chat.ToggleReaction(peer.PeerId, reactId, msg.Emoji);
                 break;
 
+            case ControlMessageType.ChatPin when msg.MessageId is long pinId:
+                updated = _chat.TogglePin(peer.PeerId, peer.IsHost, pinId);
+                break;
+
             case ControlMessageType.Typing:
                 // At most one typing notice per second per peer reaches the others.
                 var now = DateTime.UtcNow;
@@ -524,6 +603,136 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
 
         if (updated != null)
             await BroadcastControlAsync(ControlMessage.CreateChatUpdated(updated), excludePeerId: 0).ConfigureAwait(false);
+    }
+
+    private static bool IsChannelCommand(ControlMessageType type) => type is
+        ControlMessageType.ChannelCreate or ControlMessageType.ChannelRename or
+        ControlMessageType.ChannelDelete or ControlMessageType.ChannelJoin or
+        ControlMessageType.ChannelMovePeer;
+
+    private async Task HandleChannelCommandAsync(ConnectedPeer peer, ControlMessage msg)
+    {
+        List<VoiceChannelInfo>? channelsSnapshot = null;
+        List<PeerInfo>? peersSnapshot = null;
+
+        lock (_idLock)
+        {
+            switch (msg.Type)
+            {
+                case ControlMessageType.ChannelCreate:
+                {
+                    if (_channels.Count >= MaxChannels)
+                        return;
+                    int newId = _nextChannelId++;
+                    string name = NormalizeChannelName(msg.ChannelName, $"Канал {newId}");
+                    _channels.Add(new VoiceChannelInfo(newId, name, IsDefault: false));
+                    peer.ChannelId = newId;
+                    break;
+                }
+
+                case ControlMessageType.ChannelJoin when msg.ChannelId is int targetCh:
+                {
+                    if (!_channels.Any(c => c.ChannelId == targetCh) || peer.ChannelId == targetCh)
+                        return;
+                    peer.ChannelId = targetCh;
+                    break;
+                }
+
+                case ControlMessageType.ChannelMovePeer when msg.TargetPeerId is ushort targetPeerId && msg.ChannelId is int targetCh:
+                {
+                    if (!peer.IsHost && targetPeerId != peer.PeerId)
+                        return;
+                    if (!_channels.Any(c => c.ChannelId == targetCh))
+                        return;
+                    if (!_peers.TryGetValue(targetPeerId, out var targetPeer) || targetPeer.ChannelId == targetCh)
+                        return;
+                    targetPeer.ChannelId = targetCh;
+                    break;
+                }
+
+                case ControlMessageType.ChannelRename when msg.ChannelId is int renameCh:
+                {
+                    if (!peer.IsHost && renameCh == 1)
+                        return;
+                    int idx = _channels.FindIndex(c => c.ChannelId == renameCh);
+                    if (idx < 0)
+                        return;
+                    string name = NormalizeChannelName(msg.ChannelName, _channels[idx].Name);
+                    if (name == _channels[idx].Name)
+                        return;
+                    _channels[idx] = _channels[idx] with { Name = name };
+                    break;
+                }
+
+                case ControlMessageType.ChannelDelete when msg.ChannelId is int delCh:
+                {
+                    if (!peer.IsHost || delCh == 1)
+                        return;
+                    int idx = _channels.FindIndex(c => c.ChannelId == delCh);
+                    if (idx < 0)
+                        return;
+                    _channels.RemoveAt(idx);
+                    foreach (var p in _peers.Values)
+                    {
+                        if (p.ChannelId == delCh)
+                            p.ChannelId = 1;
+                    }
+                    break;
+                }
+
+                default:
+                    return;
+            }
+
+            channelsSnapshot = _channels.ToList();
+            peersSnapshot = _peers.Values.OrderBy(p => p.PeerId).Select(p => p.ToPeerInfo()).ToList();
+        }
+
+        if (channelsSnapshot != null && peersSnapshot != null)
+            await BroadcastControlAsync(ControlMessage.CreateChannelsUpdated(channelsSnapshot, peersSnapshot), excludePeerId: 0).ConfigureAwait(false);
+    }
+
+    public static string NormalizeChannelName(string? name, string fallback)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            return fallback;
+        string cleaned = new string(name.Where(c => !char.IsControl(c)).ToArray()).Trim();
+        if (cleaned.Length == 0)
+            return fallback;
+        return cleaned.Length <= 28 ? cleaned : cleaned[..28].TrimEnd();
+    }
+
+    private Task HandleSoundboardAsync(ConnectedPeer peer, SoundboardClipPacket clip)
+    {
+        if (string.IsNullOrWhiteSpace(clip.AudioBase64) || clip.AudioBase64.Length > 360_000)
+            return Task.CompletedTask;
+
+        string fmt = (clip.Format ?? string.Empty).Trim().TrimStart('.').ToLowerInvariant();
+        if (fmt is not ("wav" or "mp3" or "ogg" or "m4a"))
+            return Task.CompletedTask;
+
+        if (!peer.TryAcquireSoundboardSlot())
+            return Task.CompletedTask;
+
+        var sanitized = clip with
+        {
+            FromPeerId = peer.PeerId,
+            FromNickname = peer.Nickname,
+            Format = fmt,
+            ClipName = string.IsNullOrWhiteSpace(clip.ClipName) ? "Звук" : clip.ClipName.Trim()[..Math.Min(40, clip.ClipName.Trim().Length)]
+        };
+
+        int senderChannel = peer.ChannelId;
+        CancellationToken ct;
+        try { ct = _cts?.Token ?? CancellationToken.None; }
+        catch (ObjectDisposedException) { return Task.CompletedTask; }
+
+        var msg = ControlMessage.CreateSoundboardPlay(sanitized);
+        var sends = _peers
+            .Where(kvp => kvp.Key != peer.PeerId && kvp.Value.ChannelId == senderChannel)
+            .Select(kvp => SendToPeerAsync(kvp.Value, msg, ct))
+            .ToArray();
+        return Task.WhenAll(sends);
     }
 
     private async Task UdpReceiveLoopAsync(CancellationToken ct)
@@ -560,12 +769,16 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
 
     private void ForwardVoiceToOthers(ushort senderPeerId, VoicePacket parsedPacket)
     {
+        int senderChannel = _peers.TryGetValue(senderPeerId, out var sender) ? sender.ChannelId : 1;
         foreach (var kvp in _peers)
         {
             if (kvp.Key == senderPeerId)
                 continue;
 
             var target = kvp.Value;
+            if (target.ChannelId != senderChannel)
+                continue;
+
             if (target.IsHost)
             {
                 try { target.LocalVoiceSink?.Invoke(parsedPacket); }
@@ -632,9 +845,21 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
             return Task.CompletedTask;
 
         // Enqueue non-blockingly so a slow peer never stalls broadcasts to everyone else.
-        // If the bounded queue overflows, the peer stopped draining its socket and is disconnected.
+        // Reserve half of the bounded queue for critical messages so bursts of volatile state
+        // updates (e.g. rapid mute toggles or typing indicators) can never fill the queue and
+        // disconnect healthy peers when a critical message (like PeerJoined) arrives next.
+        bool isVolatile = message.Type is ControlMessageType.PeerMuteChanged or
+            ControlMessageType.PeerTyping or
+            ControlMessageType.MusicState or
+            ControlMessageType.PeerStreamChanged;
+        if (isVolatile && peer.Outbound.Reader.CanCount && peer.Outbound.Reader.Count >= ControlQueueCapacity / 2)
+            return Task.CompletedTask;
+
         if (!peer.Outbound.Writer.TryWrite(message))
         {
+            if (isVolatile)
+                return Task.CompletedTask;
+
             peer.Outbound.Writer.TryComplete();
             peer.Tcp?.Dispose();
         }
@@ -676,6 +901,25 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
             if (id >= 2 && !_peers.ContainsKey(id))
                 return id;
         }
+    }
+
+    private string AllocateUniqueNicknameLocked(string? requested, string fallback, ushort excludePeerId)
+    {
+        string baseNick = NormalizeNickname(requested, fallback);
+        if (!_peers.Values.Any(p => p.PeerId != excludePeerId && string.Equals(p.Nickname, baseNick, StringComparison.OrdinalIgnoreCase)))
+            return baseNick;
+
+        for (int suffixNum = 2; suffixNum < 1000; suffixNum++)
+        {
+            string suffix = $" ({suffixNum})";
+            int maxBase = Math.Max(1, MaxNicknameLength - suffix.Length);
+            string trimmedBase = baseNick.Length <= maxBase ? baseNick : baseNick[..maxBase].TrimEnd();
+            string candidate = trimmedBase + suffix;
+            if (!_peers.Values.Any(p => p.PeerId != excludePeerId && string.Equals(p.Nickname, candidate, StringComparison.OrdinalIgnoreCase)))
+                return candidate;
+        }
+
+        return baseNick;
     }
 
     public static string? NormalizeAvatar(string? base64)
@@ -758,6 +1002,7 @@ public sealed partial class RoomServer : ILocalServerBridge, IAsyncDisposable
         _peers.Clear();
         foreach (var publisherId in _streams.Keys)
             EndStreamRelay(publisherId);
+        _musicRelay.Dispose();
 
         var tasks = new[] { _tcpAcceptLoop, _udpReceiveLoop, _watchdogLoop }
             .OfType<Task>()

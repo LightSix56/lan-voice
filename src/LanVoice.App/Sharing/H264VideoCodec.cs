@@ -231,11 +231,14 @@ internal sealed class D3D11VideoConverter : IDisposable
     private int _srcWidth;
     private int _srcHeight;
 
-    private ID3D11Texture2D? _nv12Gpu;
+    private const int Nv12RingSize = 3;
+    private readonly List<ID3D11Texture2D> _nv12Ring = new(Nv12RingSize);
+    private readonly List<ID3D11VideoProcessorOutputView> _vpOutViews = new(Nv12RingSize);
+    private int _nv12RingCursor;
+    private ID3D11Texture2D? _lastRenderedNv12;
     private ID3D11Texture2D? _nv12Staging;
     private ID3D11VideoProcessorEnumerator? _vpEnum;
     private ID3D11VideoProcessor? _vp;
-    private ID3D11VideoProcessorOutputView? _vpOutView;
     private ID3D11Texture2D? _lastSourceTexture;
     private bool _usesUploadCopy;
     private ID3D11VideoProcessorInputView? _vpInView;
@@ -343,14 +346,20 @@ internal sealed class D3D11VideoConverter : IDisposable
             InputSurface = _vpInView!
         };
 
-        _videoContext.VideoProcessorBlt(_vp!, _vpOutView!, 0, 1, [stream]);
+        int slot = _nv12RingCursor;
+        _nv12RingCursor = (_nv12RingCursor + 1) % _nv12Ring.Count;
+        var outTex = _nv12Ring[slot];
+        var outView = _vpOutViews[slot];
+
+        _videoContext.VideoProcessorBlt(_vp!, outView, 0, 1, [stream]);
         Context.Flush();
-        return _nv12Gpu!;
+        _lastRenderedNv12 = outTex;
+        return outTex;
     }
 
     public void ReadNv12ToCpuBuffer(byte[] nv12Dest)
     {
-        if (_nv12Gpu == null)
+        if (_lastRenderedNv12 == null)
             return;
 
         _nv12Staging ??= Device.CreateTexture2D(new Texture2DDescription
@@ -366,7 +375,7 @@ internal sealed class D3D11VideoConverter : IDisposable
             CPUAccessFlags = CpuAccessFlags.Read
         });
 
-        Context.CopyResource(_nv12Staging, _nv12Gpu);
+        Context.CopyResource(_nv12Staging, _lastRenderedNv12);
         var mapped = Context.Map(_nv12Staging, 0, MapMode.Read);
         try
         {
@@ -424,26 +433,49 @@ internal sealed class D3D11VideoConverter : IDisposable
         _vpInView = null;
         _lastSourceTexture = null;
         _usesUploadCopy = false;
-        _vpOutView?.Dispose();
+        foreach (var v in _vpOutViews) v.Dispose();
+        _vpOutViews.Clear();
         _vp?.Dispose();
         _vpEnum?.Dispose();
 
         _srcWidth = srcWidth;
         _srcHeight = srcHeight;
 
-        if (_nv12Gpu == null)
+        if (_nv12Ring.Count == 0)
         {
-            _nv12Gpu = Device.CreateTexture2D(new Texture2DDescription
+            for (int i = 0; i < Nv12RingSize; i++)
             {
-                Width = (uint)_dstWidth,
-                Height = (uint)_dstHeight,
-                MipLevels = 1,
-                ArraySize = 1,
-                Format = Format.NV12,
-                SampleDescription = new SampleDescription(1, 0),
-                Usage = ResourceUsage.Default,
-                BindFlags = BindFlags.RenderTarget
-            });
+                ID3D11Texture2D tex;
+                try
+                {
+                    tex = Device.CreateTexture2D(new Texture2DDescription
+                    {
+                        Width = (uint)_dstWidth,
+                        Height = (uint)_dstHeight,
+                        MipLevels = 1,
+                        ArraySize = 1,
+                        Format = Format.NV12,
+                        SampleDescription = new SampleDescription(1, 0),
+                        Usage = ResourceUsage.Default,
+                        BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource
+                    });
+                }
+                catch
+                {
+                    tex = Device.CreateTexture2D(new Texture2DDescription
+                    {
+                        Width = (uint)_dstWidth,
+                        Height = (uint)_dstHeight,
+                        MipLevels = 1,
+                        ArraySize = 1,
+                        Format = Format.NV12,
+                        SampleDescription = new SampleDescription(1, 0),
+                        Usage = ResourceUsage.Default,
+                        BindFlags = BindFlags.RenderTarget
+                    });
+                }
+                _nv12Ring.Add(tex);
+            }
         }
 
         var contentDesc = new VideoProcessorContentDescription
@@ -466,24 +498,33 @@ internal sealed class D3D11VideoConverter : IDisposable
             ViewDimension = VideoProcessorOutputViewDimension.Texture2D,
             Texture2D = new Texture2DVideoProcessorOutputView { MipSlice = 0 }
         };
-        _videoDevice.CreateVideoProcessorOutputView(_nv12Gpu, _vpEnum, outDesc, out _vpOutView).CheckError();
+        foreach (var tex in _nv12Ring)
+        {
+            _videoDevice.CreateVideoProcessorOutputView(tex, _vpEnum, outDesc, out var view).CheckError();
+            _vpOutViews.Add(view);
+        }
     }
 
     public void Dispose()
     {
         _vpInView?.Dispose();
-        _vpOutView?.Dispose();
+        foreach (var v in _vpOutViews) v.Dispose();
+        _vpOutViews.Clear();
         _vp?.Dispose();
         _vpEnum?.Dispose();
         _nv12Staging?.Dispose();
-        _nv12Gpu?.Dispose();
+        foreach (var t in _nv12Ring) t.Dispose();
+        _nv12Ring.Clear();
+        _lastRenderedNv12 = null;
         _bgraUpload?.Dispose();
         _videoContext?.Dispose();
         _videoDevice?.Dispose();
         DeviceManager?.Dispose();
-        Context.Dispose();
         if (_ownsDevice)
+        {
+            Context.Dispose();
             Device.Dispose();
+        }
     }
 }
 
@@ -520,7 +561,15 @@ public sealed class H264VideoEncoder : IDisposable
         _converter = new D3D11VideoConverter(_width, _height, _fps, d3dDev);
         _cpuNv12 = new byte[_width * _height * 3 / 2];
 
-        InitializeEncoder(bitrateBps);
+        try
+        {
+            InitializeEncoder(bitrateBps);
+        }
+        catch
+        {
+            _converter.Dispose();
+            throw;
+        }
     }
 
     public int Width => _width;
@@ -693,7 +742,10 @@ public sealed class H264VideoEncoder : IDisposable
             using var buf = MediaFactory.MFCreateDXGISurfaceBuffer(typeof(ID3D11Texture2D).GUID, nv12Tex, 0, false);
             using var buf2d = buf.QueryInterfaceOrNull<IMF2DBuffer>();
             if (buf2d != null)
-                buf.CurrentLength = buf2d.ContiguousLength;
+            {
+                try { buf.CurrentLength = buf2d.ContiguousLength; }
+                catch { /* GPU-only DXGI surface without contiguous 1D length query support */ }
+            }
             sample.AddBuffer(buf);
             return sample;
         }
@@ -839,15 +891,77 @@ public sealed class H264VideoEncoder : IDisposable
             }
             else if (type == MediaEventTypes.TransformHaveOutput)
             {
-                int hr = MfRuntime.CallProcessOutput(_encoder, ProcessOutputFlags.None, null, out var outSample, out _);
-                if (hr >= 0 && outSample != null)
-                {
-                    using (outSample)
-                        ExtractPacket(outSample, packets);
-                }
+                PullOneAsyncOutput(packets);
             }
         }
         return true;
+    }
+
+    private void PullOneAsyncOutput(List<EncodedVideoPacket> packets)
+    {
+        var outStreamInfo = _encoder.GetOutputStreamInfo(0);
+        bool mftProvidesSamples = (outStreamInfo.Flags & 0x100 /* MFT_OUTPUT_STREAM_PROVIDES_SAMPLES */) != 0 ||
+                                  (outStreamInfo.Flags & 0x200 /* MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES */) != 0;
+
+        IMFSample? allocSample = null;
+        IMFMediaBuffer? allocBuf = null;
+        if (!mftProvidesSamples)
+        {
+            allocSample = MediaFactory.MFCreateSample();
+            allocBuf = MediaFactory.MFCreateMemoryBuffer(Math.Max(256 * 1024, outStreamInfo.Size));
+            allocSample.AddBuffer(allocBuf);
+        }
+
+        try
+        {
+            int hr = MfRuntime.CallProcessOutput(_encoder, ProcessOutputFlags.None, allocSample, out var outSample, out _);
+            if (hr == MfRuntime.MF_E_TRANSFORM_NEED_MORE_INPUT)
+                return;
+            if (hr == MfRuntime.MF_E_TRANSFORM_STREAM_CHANGE)
+            {
+                RenegotiateAsyncOutputType();
+                return;
+            }
+            if (hr < 0)
+                Marshal.ThrowExceptionForHR(hr);
+
+            if (outSample != null)
+            {
+                ExtractPacket(outSample, packets);
+                if (mftProvidesSamples)
+                    outSample.Dispose();
+            }
+        }
+        finally
+        {
+            allocBuf?.Dispose();
+            allocSample?.Dispose();
+        }
+    }
+
+    private void RenegotiateAsyncOutputType()
+    {
+        for (int i = 0; ; i++)
+        {
+            IMFMediaType avail;
+            try
+            {
+                avail = _encoder.GetOutputAvailableType(0, i);
+            }
+            catch (SharpGenException)
+            {
+                break;
+            }
+
+            using (avail)
+            {
+                if (avail.GetGUID(MediaTypeAttributeKeys.Subtype, out var sub).Success && sub == MfRuntime.SubtypeH264)
+                {
+                    _encoder.SetOutputType(0, avail, 0);
+                    return;
+                }
+            }
+        }
     }
 
     private static void ExtractPacket(IMFSample sample, List<EncodedVideoPacket> packets)
@@ -1013,9 +1127,10 @@ public sealed class H264VideoDecoder : IDisposable
                             _height = visH;
                         }
                     }
-                    _stride = current.GetUInt32(MfRuntime.MF_MT_DEFAULT_STRIDE, out uint s).Success && s > 0
-                        ? (int)s
-                        : _width;
+                    int signedStride = current.GetUInt32(MfRuntime.MF_MT_DEFAULT_STRIDE, out uint s).Success
+                        ? unchecked((int)s)
+                        : 0;
+                    _stride = signedStride > 0 ? signedStride : _width;
                     return;
                 }
             }
@@ -1137,12 +1252,17 @@ public sealed class H264VideoDecoder : IDisposable
             _bgra = new byte[bgraSize];
 
         int codedH = Math.Max(_height, _codedHeight);
+        if (_offsetX < 0 || _offsetY < 0 || _offsetY + _height > codedH)
+            return false;
+
         using var buf2d = buffer.QueryInterfaceOrNull<IMF2DBuffer>();
         if (buf2d != null)
         {
             buf2d.Lock2D(out IntPtr scan0, out int pitch);
             try
             {
+                if (pitch <= 0 || _offsetX + _width > pitch)
+                    return false;
                 Nv12ToBgra((byte*)scan0, pitch, codedH, _offsetX, _offsetY, _width, _height, _bgra);
                 return true;
             }
@@ -1157,7 +1277,8 @@ public sealed class H264VideoDecoder : IDisposable
             try
             {
                 int pitch = Math.Max(_width, _stride);
-                if (curLen >= pitch * codedH * 3 / 2)
+                long minBytes = (long)pitch * codedH + (long)pitch * ((codedH + 1) / 2);
+                if (_offsetX + _width <= pitch && curLen >= minBytes)
                 {
                     Nv12ToBgra((byte*)ptr, pitch, codedH, _offsetX, _offsetY, _width, _height, _bgra);
                     return true;

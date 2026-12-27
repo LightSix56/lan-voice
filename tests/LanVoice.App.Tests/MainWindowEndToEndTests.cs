@@ -112,13 +112,30 @@ public class MainWindowEndToEndTests
         return path;
     }
 
-    private static int FreePort()
+    internal static int FreePort(IPAddress? address = null)
     {
-        var l = new TcpListener(IPAddress.Loopback, 0);
-        l.Start();
-        int port = ((IPEndPoint)l.LocalEndpoint).Port;
-        l.Stop();
-        return port;
+        var ip = address ?? IPAddress.Loopback;
+        int start = 30000 + Random.Shared.Next(0, 10000);
+        for (int i = 0; i < 200; i++)
+        {
+            int candidate = 30000 + ((start - 30000 + i) % 18000);
+            TcpListener? tcp = null;
+            UdpClient? udp = null;
+            try
+            {
+                tcp = new TcpListener(ip, candidate);
+                tcp.Start();
+                udp = new UdpClient(new IPEndPoint(ip, candidate));
+                return candidate;
+            }
+            catch (SocketException) { }
+            finally
+            {
+                try { udp?.Dispose(); } catch { }
+                try { tcp?.Stop(); } catch { }
+            }
+        }
+        throw new InvalidOperationException("No free TCP+UDP port available.");
     }
 
     internal static void EnsureApp()
@@ -136,6 +153,7 @@ public class MainWindowEndToEndTests
         string work = Path.Combine(OutDir, "work-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(work);
         Environment.SetEnvironmentVariable("LANVOICE_SETTINGS_PATH", Path.Combine(work, "settings.json"));
+        Environment.SetEnvironmentVariable("LANVOICE_DISABLE_AUTO_UPDATE", "1");
 
         RunSta(async () =>
         {

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net.Sockets;
 using LanVoice.Core.Protocol;
+using LanVoice.Core.Updates;
 
 namespace LanVoice.Core.Session;
 
@@ -10,6 +11,8 @@ public sealed partial class RoomServer
     public const long MaxRoomStorageBytes = 8L * 1024 * 1024 * 1024;
     public const long MaxStickerBytes = 4L * 1024 * 1024;
     public const int MaxDataConnectionsPerPeer = 8;
+    public const int MaxConcurrentUpdateConnections = 4;
+    public const int MaxConcurrentUpdateConnectionsPerIp = 1;
     private static readonly TimeSpan DataIdleTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan StreamWriteTimeout = TimeSpan.FromSeconds(20);
 
@@ -18,15 +21,17 @@ public sealed partial class RoomServer
 
     private sealed record StoredFile(string FileId, string Path, string FileName, long Size);
 
-    private sealed class StreamRelay
+    private sealed class StreamRelay : IDisposable
     {
         private readonly ConcurrentDictionary<long, MediaQueue> _subscribers = new();
         private readonly Action<int> _onViewersChanged;
         private readonly object _videoCacheSync = new();
         private readonly List<byte[]> _h264Gop = new();
+        private readonly SemaphoreSlim _broadcastLock = new(1, 1);
         private long _nextSubscriberId;
         private byte[]? _lastVideo;
         private volatile bool _ended;
+        private int _disposed;
 
         public StreamRelay(Action<int> onViewersChanged) => _onViewersChanged = onViewersChanged;
 
@@ -34,7 +39,37 @@ public sealed partial class RoomServer
         public int ViewerCount => _subscribers.Count;
 
         /// <summary>Serializes viewer-count broadcasts so a stale count never overtakes a newer one.</summary>
-        public SemaphoreSlim BroadcastLock { get; } = new(1, 1);
+        public async Task RunBroadcastAsync(Func<Task> action)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                return;
+
+            try
+            {
+                await _broadcastLock.WaitAsync().ConfigureAwait(false);
+            }
+            catch (ObjectDisposedException)
+            {
+                return;
+            }
+
+            try
+            {
+                if (Volatile.Read(ref _disposed) == 0 && !_ended)
+                    await action().ConfigureAwait(false);
+            }
+            finally
+            {
+                try { _broadcastLock.Release(); } catch (ObjectDisposedException) { }
+            }
+        }
+
+        public void Dispose()
+        {
+            End();
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                _broadcastLock.Dispose();
+        }
 
         public void Publish(byte[] frame)
         {
@@ -185,10 +220,12 @@ public sealed partial class RoomServer
                 finally
                 {
                     relay.Unsubscribe(id);
+                    queue.Dispose();
                     if (!token.IsCancellationRequested)
                     {
                         try { onEnded(); } catch { }
                     }
+                    try { _cts.Dispose(); } catch { }
                 }
             }, CancellationToken.None);
         }
@@ -201,8 +238,31 @@ public sealed partial class RoomServer
 
     private readonly string _storageDirectory;
     private readonly ConcurrentDictionary<string, StoredFile> _files = new();
+    private readonly ConcurrentDictionary<string, long> _musicFiles = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<ushort, StreamRelay> _streams = new();
+    private readonly StreamRelay _musicRelay = new(_ => { });
+    private readonly ConcurrentDictionary<System.Net.IPAddress, int> _activeUpdatesByIp = new();
     private long _storedBytes;
+    private int _activeUpdateConnections;
+
+    public long StoredBytes => Interlocked.Read(ref _storedBytes);
+
+    /// <summary>Deletes a temporary uploaded music track and releases its room storage quota.</summary>
+    public void ReleaseUploadedMusicFile(string? savedPath)
+    {
+        if (string.IsNullOrWhiteSpace(savedPath))
+            return;
+
+        if (_musicFiles.TryRemove(savedPath, out long size))
+            Interlocked.Add(ref _storedBytes, -size);
+
+        try
+        {
+            if (File.Exists(savedPath))
+                File.Delete(savedPath);
+        }
+        catch { }
+    }
 
     // ---------------- Local (host) bridge ----------------
 
@@ -263,10 +323,65 @@ public sealed partial class RoomServer
         return new LocalSubscription(relay, onFrame, onEnded);
     }
 
+    public void PublishMusicOpusPacket(byte[] opusPacket)
+    {
+        if (opusPacket.Length > 0 && opusPacket.Length < BinaryFraming.MaxFrameBytes - 1)
+            _musicRelay.Publish(MediaFrame.Wrap(MediaFrameKind.Audio, opusPacket));
+    }
+
+    public IDisposable SubscribeLocalMusic(Action<byte[]> onOpusPacket)
+    {
+        return new LocalSubscription(_musicRelay, frame =>
+        {
+            if (frame.Length > 1 && frame[0] == (byte)MediaFrameKind.Audio)
+                onOpusPacket(frame.AsSpan(1).ToArray());
+        }, () => { });
+    }
+
     // ---------------- Remote data connections ----------------
 
     private async Task HandleDataConnectionAsync(ControlMessage hello, TcpClient tcp, Stream stream, CancellationToken ct)
     {
+        // Pre-join update check/download: authenticated by the room password handshake (SecureTransport),
+        // bounded to prevent bandwidth/disk DoS from unauthenticated LAN peers when no password is set.
+        if (hello.Purpose is DataPurpose.AppUpdateCheck or DataPurpose.AppUpdate)
+        {
+            var remoteIp = (tcp.Client.RemoteEndPoint as System.Net.IPEndPoint)?.Address;
+            if (remoteIp != null)
+            {
+                int perIp = _activeUpdatesByIp.AddOrUpdate(remoteIp, 1, (_, c) => c + 1);
+                if (perIp > MaxConcurrentUpdateConnectionsPerIp)
+                {
+                    DecrementUpdateIpCounter(remoteIp);
+                    await TrySendDataRejected(stream, "С этого адреса уже идёт загрузка обновления.", ct);
+                    return;
+                }
+            }
+
+            if (Interlocked.Increment(ref _activeUpdateConnections) > MaxConcurrentUpdateConnections)
+            {
+                Interlocked.Decrement(ref _activeUpdateConnections);
+                if (remoteIp != null)
+                    DecrementUpdateIpCounter(remoteIp);
+                await TrySendDataRejected(stream, "Хост сейчас занят раздачей обновления. Попробуйте через пару секунд.", ct);
+                return;
+            }
+            try
+            {
+                if (hello.Purpose == DataPurpose.AppUpdateCheck)
+                    await HandleAppUpdateCheckAsync(stream, ct).ConfigureAwait(false);
+                else
+                    await HandleAppUpdateDownloadAsync(stream, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _activeUpdateConnections);
+                if (remoteIp != null)
+                    DecrementUpdateIpCounter(remoteIp);
+            }
+            return;
+        }
+
         if (hello.PeerId is not ushort peerId ||
             !_peers.TryGetValue(peerId, out var peer) ||
             peer.IsHost ||
@@ -297,6 +412,12 @@ public sealed partial class RoomServer
                     break;
                 case DataPurpose.StreamSubscribe:
                     await HandleStreamSubscribeAsync(hello, stream, ct).ConfigureAwait(false);
+                    break;
+                case DataPurpose.MusicSubscribe:
+                    await HandleMusicSubscribeAsync(stream, ct).ConfigureAwait(false);
+                    break;
+                case DataPurpose.MusicUpload:
+                    await HandleMusicUploadAsync(peer, hello, stream, ct).ConfigureAwait(false);
                     break;
                 default:
                     await TrySendDataRejected(stream, "Неизвестный тип передачи.", ct);
@@ -372,6 +493,117 @@ public sealed partial class RoomServer
         catch (OperationCanceledException) { }
     }
 
+    private async Task HandleAppUpdateCheckAsync(Stream stream, CancellationToken ct)
+    {
+        var release = ReleaseProvider?.Invoke();
+        if (release == null || !File.Exists(release.FilePath))
+        {
+            await TrySendDataRejected(stream, "На ПК хоста не найден файл обновления.", ct);
+            return;
+        }
+
+        long size = new FileInfo(release.FilePath).Length;
+        string? sha256 = release.Sha256 ?? ReleaseScanner.ComputeFileSha256Hex(release.FilePath);
+        await ControlFraming.WriteAsync(stream, ControlMessage.CreateDataAccepted(fileSize: size, appVersion: release.Version, appUpdateSha256: sha256), ct).ConfigureAwait(false);
+    }
+
+    private async Task HandleMusicSubscribeAsync(Stream stream, CancellationToken ct)
+    {
+        await ControlFraming.WriteAsync(stream, ControlMessage.CreateDataAccepted(), ct).ConfigureAwait(false);
+        var (subId, queue) = _musicRelay.Subscribe();
+        try
+        {
+            await foreach (var frame in queue.ReadAllAsync(ct).ConfigureAwait(false))
+            {
+                using var writeTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                writeTimeout.CancelAfter(StreamWriteTimeout);
+                await BinaryFraming.WriteFrameAsync(stream, frame, writeTimeout.Token).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            _musicRelay.Unsubscribe(subId);
+            queue.Dispose();
+        }
+    }
+
+    private async Task HandleMusicUploadAsync(ConnectedPeer peer, ControlMessage hello, Stream stream, CancellationToken ct)
+    {
+        const long maxMusicFileBytes = 50L * 1024 * 1024;
+        long size = hello.FileSize ?? -1;
+        if (size <= 0 || size > maxMusicFileBytes)
+        {
+            await TrySendDataRejected(stream, "Аудиофайл должен быть не больше 50 МБ.", ct);
+            return;
+        }
+
+        if (Interlocked.Add(ref _storedBytes, size) > MaxRoomStorageBytes)
+        {
+            Interlocked.Add(ref _storedBytes, -size);
+            await TrySendDataRejected(stream, "Хранилище комнаты заполнено.", ct);
+            return;
+        }
+
+        string safeName = SanitizeFileName(hello.FileName);
+        string musicDir = Path.Combine(_storageDirectory, "music");
+        Directory.CreateDirectory(musicDir);
+        string savedPath = Path.Combine(musicDir, Guid.NewGuid().ToString("N") + Path.GetExtension(safeName));
+        bool handedOff = false;
+
+        try
+        {
+            await ControlFraming.WriteAsync(stream, ControlMessage.CreateDataAccepted(fileSize: size), ct).ConfigureAwait(false);
+            await using (var dst = new FileStream(savedPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 81920, useAsync: true))
+            {
+                var touchProgress = new Progress<long>(_ => peer.Touch());
+                await CopyExactAsync(stream, dst, size, touchProgress, ct, DataIdleTimeout).ConfigureAwait(false);
+            }
+
+            _musicFiles[savedPath] = size;
+            handedOff = true;
+            await ControlFraming.WriteAsync(stream, ControlMessage.CreateUploadComplete(Path.GetFileName(savedPath)), ct).ConfigureAwait(false);
+            if (MusicFileUploaded != null)
+                MusicFileUploaded.Invoke(peer.PeerId, peer.Nickname, safeName, savedPath);
+            else
+                ReleaseUploadedMusicFile(savedPath);
+        }
+        catch
+        {
+            if (handedOff)
+            {
+                ReleaseUploadedMusicFile(savedPath);
+            }
+            else
+            {
+                Interlocked.Add(ref _storedBytes, -size);
+                try { File.Delete(savedPath); } catch { }
+            }
+            throw;
+        }
+    }
+
+    private async Task HandleAppUpdateDownloadAsync(Stream stream, CancellationToken ct)
+    {
+        var release = ReleaseProvider?.Invoke();
+        if (release == null || !File.Exists(release.FilePath))
+        {
+            await TrySendDataRejected(stream, "На ПК хоста не найден файл обновления.", ct);
+            return;
+        }
+
+        await using var src = new FileStream(release.FilePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 81920, useAsync: true);
+        long size = src.Length;
+        string? sha256 = release.Sha256 ?? ReleaseScanner.ComputeFileSha256Hex(release.FilePath);
+        await ControlFraming.WriteAsync(stream, ControlMessage.CreateDataAccepted(fileSize: size, appVersion: release.Version, appUpdateSha256: sha256), ct).ConfigureAwait(false);
+        await CopyExactAsync(src, stream, size, progress: null, ct, DataIdleTimeout).ConfigureAwait(false);
+        await stream.FlushAsync(ct).ConfigureAwait(false);
+
+        using var linger = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        linger.CancelAfter(DataIdleTimeout);
+        try { await stream.ReadAsync(new byte[1], linger.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) { }
+    }
+
     private async Task HandleStreamPublishAsync(ConnectedPeer peer, Stream stream, CancellationToken ct)
     {
         var relay = BeginStreamRelay(peer.PeerId);
@@ -413,9 +645,18 @@ public sealed partial class RoomServer
         var (id, queue) = relay.Subscribe();
         using var session = CancellationTokenSource.CreateLinkedTokenSource(ct);
         // The viewer never sends anything: a completed read means it closed the window/connection.
-        _ = stream.ReadAsync(new byte[1], session.Token).AsTask().ContinueWith(
-            _ => { try { session.Cancel(); } catch (ObjectDisposedException) { } },
-            TaskScheduler.Default);
+        var disconnectMonitor = Task.Run(async () =>
+        {
+            try
+            {
+                await stream.ReadAsync(new byte[1], session.Token).ConfigureAwait(false);
+                try { session.Cancel(); } catch (ObjectDisposedException) { }
+            }
+            catch
+            {
+                // Cancelled or stream closed: expected on teardown.
+            }
+        }, CancellationToken.None);
 
         try
         {
@@ -429,6 +670,9 @@ public sealed partial class RoomServer
         finally
         {
             relay.Unsubscribe(id);
+            try { session.Cancel(); } catch (ObjectDisposedException) { }
+            try { await disconnectMonitor.WaitAsync(TimeSpan.FromMilliseconds(200)).ConfigureAwait(false); } catch { }
+            queue.Dispose();
         }
     }
 
@@ -443,7 +687,10 @@ public sealed partial class RoomServer
         relay = new StreamRelay(_count => { if (relay != null) _ = BroadcastViewerCountAsync(publisherId, peer, relay); });
 
         if (!_streams.TryAdd(publisherId, relay))
+        {
+            relay.Dispose();
             return null;
+        }
 
         peer.StreamViewers = 0;
         peer.IsStreaming = true;
@@ -451,10 +698,8 @@ public sealed partial class RoomServer
         return relay;
     }
 
-    private async Task BroadcastViewerCountAsync(ushort publisherId, ConnectedPeer peer, StreamRelay relay)
-    {
-        await relay.BroadcastLock.WaitAsync().ConfigureAwait(false);
-        try
+    private Task BroadcastViewerCountAsync(ushort publisherId, ConnectedPeer peer, StreamRelay relay) =>
+        relay.RunBroadcastAsync(async () =>
         {
             if (relay.IsEnded || !_streams.TryGetValue(publisherId, out var current) || !ReferenceEquals(current, relay))
                 return;
@@ -465,16 +710,11 @@ public sealed partial class RoomServer
                 return;
             peer.StreamViewers = viewers;
             await BroadcastControlAsync(ControlMessage.CreatePeerStreamChanged(publisherId, true, viewers), excludePeerId: 0).ConfigureAwait(false);
-        }
-        finally
-        {
-            relay.BroadcastLock.Release();
-        }
-    }
+        });
 
     private void StopStreamRelay(ushort publisherId, StreamRelay relay)
     {
-        relay.End();
+        relay.Dispose();
         if (!((ICollection<KeyValuePair<ushort, StreamRelay>>)_streams).Remove(new(publisherId, relay)))
             return;
 
@@ -489,7 +729,14 @@ public sealed partial class RoomServer
     private void EndStreamRelay(ushort publisherId)
     {
         if (_streams.TryRemove(publisherId, out var relay))
-            relay.End();
+            relay.Dispose();
+    }
+
+    private void DecrementUpdateIpCounter(System.Net.IPAddress ip)
+    {
+        _activeUpdatesByIp.AddOrUpdate(ip, 0, (_, c) => Math.Max(0, c - 1));
+        if (_activeUpdatesByIp.TryGetValue(ip, out int current) && current <= 0)
+            _activeUpdatesByIp.TryRemove(new KeyValuePair<System.Net.IPAddress, int>(ip, 0));
     }
 
     // ---------------- File storage ----------------
@@ -525,9 +772,19 @@ public sealed partial class RoomServer
         try { File.Delete(stored.Path); } catch { /* best effort */ }
     }
 
+    private void ReleaseStoredFile(string fileId)
+    {
+        if (_files.TryRemove(fileId, out var removed))
+        {
+            Interlocked.Add(ref _storedBytes, -removed.Size);
+            try { File.Delete(removed.Path); } catch { /* best effort if a download is still reading it */ }
+        }
+    }
+
     private void DeleteStorage()
     {
         _files.Clear();
+        _musicFiles.Clear();
         Interlocked.Exchange(ref _storedBytes, 0);
         try
         {

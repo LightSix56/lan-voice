@@ -60,14 +60,21 @@ public class StreamAudioTests
         File.WriteAllText(script, $"(New-Object Media.SoundPlayer '{wav}').PlaySync()");
         try
         {
-            string cmd = $"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File {script}"; // temp path has no spaces
-            using var launcher = Process.Start(new ProcessStartInfo("powershell.exe",
-                $"-NoProfile -Command \"Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{CommandLine='{cmd}'}} | Out-Null\"")
+            string psExe = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+            string cmd = $"\"{psExe}\" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{script}\"";
+            var psi = new ProcessStartInfo(psExe)
             {
                 CreateNoWindow = true,
-                UseShellExecute = false
-            })!;
+                UseShellExecute = false,
+                RedirectStandardError = true
+            };
+            psi.ArgumentList.Add("-NoProfile");
+            psi.ArgumentList.Add("-Command");
+            psi.ArgumentList.Add($"$res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{CommandLine='{cmd}'}}; if ($res.ReturnValue -ne 0) {{ throw ('Win32_Process.Create failed: ' + $res.ReturnValue) }}");
+            using var launcher = Process.Start(psi)!;
+            string stderr = await launcher.StandardError.ReadToEndAsync();
             await launcher.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.True(launcher.ExitCode == 0, $"Win32_Process launcher failed ({launcher.ExitCode}): {stderr}");
             await Task.Delay(4000);
         }
         finally

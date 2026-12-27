@@ -11,12 +11,14 @@ using LanVoice.App.Audio;
 using LanVoice.App.Input;
 using LanVoice.App.Sharing;
 using LanVoice.App.Stickers;
+using LanVoice.App.Updates;
 using LanVoice.App.Views;
 using LanVoice.Core.Audio;
 using LanVoice.Core.Network;
 using LanVoice.Core.Protocol;
 using LanVoice.Core.Session;
 using LanVoice.Core.Storage;
+using LanVoice.Core.Updates;
 
 namespace LanVoice.App.ViewModels;
 
@@ -31,6 +33,7 @@ public sealed class ParticipantViewItem : INotifyPropertyChanged
     private bool _isStreaming;
     private int _streamViewers;
     private string? _avatarBase64;
+    private int _channelId;
 
     public ParticipantViewItem(ParticipantSnapshot snapshot, bool isLocal, Action<ushort, float> onVolumeChanged)
     {
@@ -43,6 +46,7 @@ public sealed class ParticipantViewItem : INotifyPropertyChanged
         _isStreaming = snapshot.IsStreaming;
         _streamViewers = snapshot.StreamViewers;
         _avatarBase64 = snapshot.AvatarBase64;
+        _channelId = snapshot.ChannelId;
         _avatarImage = Controls.AvatarHelper.Decode(snapshot.AvatarBase64);
         _volumePercent = snapshot.Volume * 100f;
         _onVolumeChanged = onVolumeChanged;
@@ -156,6 +160,68 @@ public sealed class ParticipantViewItem : INotifyPropertyChanged
 
     public string VolumeLabel => $"{Math.Round(_volumePercent)}%";
 
+    public int ChannelId
+    {
+        get => _channelId;
+        set { if (_channelId != value) { _channelId = value; OnPropertyChanged(); } }
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+    private void OnPropertyChanged([CallerMemberName] string? name = null) =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+}
+
+public sealed class VoiceChannelViewItem : INotifyPropertyChanged
+{
+    private string _name;
+    private bool _isCurrentChannel;
+    private bool _canRename;
+    private bool _canDelete;
+    private bool _isDropTarget;
+
+    public VoiceChannelViewItem(int channelId, string name, bool isDefault)
+    {
+        ChannelId = channelId;
+        _name = name;
+        IsDefault = isDefault;
+        Members.CollectionChanged += (_, _) => OnPropertyChanged(nameof(MemberCountText));
+    }
+
+    public int ChannelId { get; }
+    public bool IsDefault { get; }
+    public ObservableCollection<ParticipantViewItem> Members { get; } = [];
+    public string MemberCountText => Members.Count > 0 ? $"{Members.Count}" : "";
+
+    public string Name
+    {
+        get => _name;
+        set { if (_name != value) { _name = value; OnPropertyChanged(); } }
+    }
+
+    public bool IsCurrentChannel
+    {
+        get => _isCurrentChannel;
+        set { if (_isCurrentChannel != value) { _isCurrentChannel = value; OnPropertyChanged(); } }
+    }
+
+    public bool CanRename
+    {
+        get => _canRename;
+        set { if (_canRename != value) { _canRename = value; OnPropertyChanged(); } }
+    }
+
+    public bool CanDelete
+    {
+        get => _canDelete;
+        set { if (_canDelete != value) { _canDelete = value; OnPropertyChanged(); } }
+    }
+
+    public bool IsDropTarget
+    {
+        get => _isDropTarget;
+        set { if (_isDropTarget != value) { _isDropTarget = value; OnPropertyChanged(); } }
+    }
+
     public event PropertyChangedEventHandler? PropertyChanged;
     private void OnPropertyChanged([CallerMemberName] string? name = null) =>
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
@@ -215,6 +281,18 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     private PushToTalkHook? _pttHook;
     private bool _isCapturingPttKey;
+    private bool _isCapturingMuteKey;
+    private bool _isCapturingDeafenKey;
+    private bool _isMicTesting;
+
+    private RoomMusicHost? _musicHost;
+    private StreamAudioPlayer? _musicPlayer;
+    private CancellationTokenSource? _musicSubCts;
+    private MusicStateInfo? _musicState;
+    private string _musicUrlInput = "";
+    private float _currentDuckFactor = 1.0f;
+
+    private (IPAddress Bind, IPAddress Host, int Port, string? Password)? _preJoinUpdateHost;
 
     private RoomListener? _roomListener;
     private RoomBeacon? _roomBeacon;
@@ -222,12 +300,24 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private CancellationTokenSource? _reconnectCts;
     private bool _isReconnecting;
 
+    private readonly CancellationTokenSource _updateCts = new();
+    private UpdateInfo? _availableUpdate;
+    private bool _isCheckingUpdates;
+    private bool _isDownloadingUpdate;
+    private double _updateProgressPercent;
+    private string _updateStatusText = "";
+
     public MainViewModel(Dispatcher dispatcher)
     {
         _dispatcher = dispatcher;
         _settings = AppSettingsStore.Load();
         Stickers = new StickerLibrary();
         Gifs = new GifSearchService(dispatcher);
+        Soundboard = new SoundboardManager
+        {
+            Volume = (float)(Math.Clamp(_settings.SoundboardVolumePercent, 0, 200) / 100.0),
+            Muted = _settings.SoundboardMuted
+        };
         Chat = new ChatViewModel(_voiceClient, dispatcher, msg => StatusMessage = msg, Stickers,
             sfx => PlaySound(sfx), () => IsWindowActive(), () => FlashWindow());
         _selectedPreset = ScreenCatalog.Presets[Math.Clamp(_settings.SharePresetIndex, 0, ScreenCatalog.Presets.Count - 1)];
@@ -262,10 +352,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         _audioRestartTimer.Tick += (_, _) => RestartLostAudioStreams();
 
         _voiceClient.ParticipantsChanged += () => _dispatcher.BeginInvoke(RefreshParticipants);
+        _voiceClient.ChannelsChanged += () => _dispatcher.BeginInvoke(RefreshVoiceChannels);
         _voiceClient.RttUpdated += rtt => _dispatcher.BeginInvoke(() => UpdateRoomBanner(rtt));
         _voiceClient.ChatMessageReceived += msg => _dispatcher.BeginInvoke(() => Chat.OnMessage(msg));
         _voiceClient.ChatMessageUpdated += msg => _dispatcher.BeginInvoke(() => Chat.OnMessageUpdated(msg));
         _voiceClient.PeerTyping += (id, nick) => _dispatcher.BeginInvoke(() => Chat.OnPeerTyping(id, nick));
+        _voiceClient.MusicStateReceived += state => _dispatcher.BeginInvoke(() => ApplyMusicState(state));
+        _voiceClient.SoundboardPlayed += clip => _dispatcher.BeginInvoke(() => OnRemoteSoundboardPlayed(clip));
         _voiceClient.Disconnected += reason => _ = _dispatcher.InvokeAsync(async () => await HandleUnexpectedDisconnectAsync(reason));
 
         _audioEngine = new WasapiAudioEngine(
@@ -280,11 +373,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         RefreshAudioDevices();
         RefreshCaptureTargets();
 
+        Soundboard.OutputDeviceId = _selectedOutputDevice?.Id;
         _audioEngine.StartInput(_selectedInputDevice?.Id);
         _audioEngine.StartOutput(_selectedOutputDevice?.Id);
 
-        if (_settings.PushToTalk)
-            EnablePushToTalk(true);
+        EnsureGlobalHookState();
 
         StartRoomDiscovery();
 
@@ -293,9 +386,18 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         {
             MicLevelPercent = _voiceClient.LocalMicLevelPercent;
             if (_isInRoom)
+            {
                 RefreshParticipantSpeakingStates();
+                UpdateMusicAutoDucking();
+            }
         };
         _uiTimer.Start();
+
+        if (_settings.AutoCheckUpdates &&
+            Environment.GetEnvironmentVariable("LANVOICE_DISABLE_AUTO_UPDATE") != "1")
+        {
+            _ = AutoCheckUpdatesOnStartupAsync(_updateCts.Token);
+        }
     }
 
     /// <summary>Set by the window: whether it is the foreground window (for message chimes).</summary>
@@ -308,6 +410,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public ObservableCollection<AudioDeviceItem> InputDevices { get; } = [];
     public ObservableCollection<AudioDeviceItem> OutputDevices { get; } = [];
     public ObservableCollection<ParticipantViewItem> Participants { get; } = [];
+    public ObservableCollection<ParticipantViewItem> CurrentChannelParticipants { get; } = [];
+    public ObservableCollection<VoiceChannelViewItem> VoiceChannels { get; } = [];
     public ObservableCollection<ParticipantViewItem> LiveStreams { get; } = [];
     public ObservableCollection<InlineStreamViewItem> ActiveInlineStreams { get; } = [];
     public ObservableCollection<CaptureTarget> CaptureTargets { get; } = [];
@@ -317,6 +421,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public ChatViewModel Chat { get; }
     public StickerLibrary Stickers { get; }
     public GifSearchService Gifs { get; }
+    public SoundboardManager Soundboard { get; }
+    public ObservableCollection<MusicTrackInfo> MusicQueue { get; } = [];
+    public event Action<bool>? OverlayToggled;
     public VoiceClient Client => _voiceClient;
     public IReadOnlyList<StreamHubWindow> StreamWindows => _hubs;
     public string? OutputDeviceId => _selectedOutputDevice?.Id;
@@ -353,8 +460,20 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             _settings.OutputDeviceId = value?.Id;
             SaveSettings();
             _audioEngine.StartOutput(value?.Id);
+            SwitchAuxiliaryOutputDevices(value?.Id);
             OnPropertyChanged();
         }
+    }
+
+    private void SwitchAuxiliaryOutputDevices(string? deviceId)
+    {
+        Soundboard.OutputDeviceId = deviceId;
+        lock (_musicPlayerLock)
+            _musicPlayer?.SwitchOutputDevice(deviceId);
+        foreach (var stream in ActiveInlineStreams)
+            stream.SwitchOutputDevice(deviceId);
+        foreach (var hub in _hubs)
+            hub.SwitchOutputDevice(deviceId);
     }
 
     public string Nickname
@@ -651,6 +770,339 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
     }
 
+    // ---------------- Updates ----------------
+
+    public string CurrentVersionText => $"v{AppUpdater.CurrentVersion}";
+
+    public bool AutoCheckUpdates
+    {
+        get => _settings.AutoCheckUpdates;
+        set
+        {
+            if (_settings.AutoCheckUpdates == value) return;
+            _settings.AutoCheckUpdates = value;
+            SaveSettings();
+            OnPropertyChanged();
+        }
+    }
+
+    public UpdateInfo? AvailableUpdate
+    {
+        get => _availableUpdate;
+        private set
+        {
+            _availableUpdate = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(HasAvailableUpdate));
+            OnPropertyChanged(nameof(UpdateBannerText));
+        }
+    }
+
+    public bool HasAvailableUpdate => _availableUpdate != null;
+
+    public string UpdateBannerText => _availableUpdate == null
+        ? ""
+        : $"✨ Доступна v{_availableUpdate.Version} ({_availableUpdate.SourceLabel})";
+
+    public bool IsCheckingUpdates
+    {
+        get => _isCheckingUpdates;
+        private set
+        {
+            if (_isCheckingUpdates == value) return;
+            _isCheckingUpdates = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(CanCheckUpdates));
+        }
+    }
+
+    public bool IsDownloadingUpdate
+    {
+        get => _isDownloadingUpdate;
+        private set
+        {
+            if (_isDownloadingUpdate == value) return;
+            _isDownloadingUpdate = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(CanCheckUpdates));
+            OnPropertyChanged(nameof(CanInstallUpdate));
+        }
+    }
+
+    public bool CanCheckUpdates => !_isCheckingUpdates && !_isDownloadingUpdate;
+    public bool CanInstallUpdate => !_isDownloadingUpdate && _availableUpdate != null;
+
+    public double UpdateProgressPercent
+    {
+        get => _updateProgressPercent;
+        private set { _updateProgressPercent = value; OnPropertyChanged(); }
+    }
+
+    public string UpdateStatusText
+    {
+        get => _updateStatusText;
+        private set { _updateStatusText = value; OnPropertyChanged(); OnPropertyChanged(nameof(HasUpdateStatusText)); }
+    }
+
+    public bool HasUpdateStatusText => !string.IsNullOrEmpty(_updateStatusText);
+
+    public string LocalReleasesFolderDisplay
+    {
+        get
+        {
+            var latest = ResolveHostRelease();
+            if (!string.IsNullOrWhiteSpace(_settings.LocalReleasesFolder))
+            {
+                string name = System.IO.Path.GetFileName(_settings.LocalReleasesFolder.TrimEnd('\\', '/'));
+                return latest != null ? $"{name} (v{latest.Version})" : name;
+            }
+            string? detected = ReleaseScanner.DetectReleasesFolder(null, Environment.ProcessPath ?? AppContext.BaseDirectory);
+            if (detected != null)
+            {
+                string name = System.IO.Path.GetFileName(detected.TrimEnd('\\', '/'));
+                return latest != null ? $"Авто: {name} (v{latest.Version})" : $"Авто: {name}";
+            }
+            return latest != null ? $"Текущий exe (v{latest.Version})" : "Авто (папка dist не найдена)";
+        }
+    }
+
+    public LocalReleaseInfo? ResolveHostRelease() =>
+        ReleaseScanner.FindLatestLocalRelease(_settings.LocalReleasesFolder, Environment.ProcessPath, AppUpdater.CurrentVersion);
+
+    public void SetLocalReleasesFolder(string? folder)
+    {
+        _settings.LocalReleasesFolder = string.IsNullOrWhiteSpace(folder) ? null : folder.Trim();
+        SaveSettings();
+        OnPropertyChanged(nameof(LocalReleasesFolderDisplay));
+        StatusMessage = string.IsNullOrWhiteSpace(_settings.LocalReleasesFolder)
+            ? "Папка релизов сброшена на автоопределение."
+            : $"Папка релизов хоста: {_settings.LocalReleasesFolder}";
+    }
+
+    public void DismissUpdateBanner()
+    {
+        if (!IsDownloadingUpdate)
+        {
+            AvailableUpdate = null;
+            OnPropertyChanged(nameof(CanInstallUpdate));
+        }
+    }
+
+    private async Task AutoCheckUpdatesOnStartupAsync(CancellationToken ct)
+    {
+        try
+        {
+            await Task.Delay(2500, ct);
+            await CheckForUpdatesAsync(silent: true);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch
+        {
+        }
+    }
+
+    private void CheckHostUpdateOffer()
+    {
+        var offer = AppUpdater.CheckHostOffer(
+            _voiceClient.HostAppVersion,
+            _voiceClient.HostAppUpdateSize,
+            hostSha256: _voiceClient.HostAppUpdateSha256);
+        if (offer == null)
+            return;
+
+        var best = AppUpdater.PickBestUpdate(offer, _availableUpdate);
+        if (best != null)
+        {
+            AvailableUpdate = best;
+            OnPropertyChanged(nameof(CanInstallUpdate));
+            UpdateStatusText = $"У хоста есть новая версия v{best.Version}.";
+        }
+    }
+
+    public async Task CheckForUpdatesAsync(bool silent = false)
+    {
+        if (IsCheckingUpdates || IsDownloadingUpdate)
+            return;
+
+        IsCheckingUpdates = true;
+        if (!silent)
+            UpdateStatusText = "Проверка обновлений…";
+
+        try
+        {
+            UpdateInfo? hostOffer = null;
+            if (IsInRoom && _roomServer == null)
+            {
+                _preJoinUpdateHost = null;
+                hostOffer = AppUpdater.CheckHostOffer(
+                    _voiceClient.HostAppVersion,
+                    _voiceClient.HostAppUpdateSize,
+                    hostSha256: _voiceClient.HostAppUpdateSha256);
+            }
+            else if (!IsInRoom && SelectedInterface != null)
+            {
+                // Pre-join host update probe (checks saved host IP or discovered LAN/Radmin room).
+                IPAddress? probeIp = null;
+                int probePort = AudioConstants.DefaultPort;
+                if (TryParseHostPort(HostAddressInput, AudioConstants.DefaultPort, out var parsedIp, out int parsedPort) && parsedIp != null)
+                {
+                    probeIp = parsedIp;
+                    probePort = parsedPort;
+                }
+                else if (DiscoveredRooms.FirstOrDefault() is { } disc)
+                {
+                    probeIp = disc.Address;
+                    probePort = disc.Port;
+                }
+
+                if (probeIp != null)
+                {
+                    try
+                    {
+                        string pwd = JoinPasswordInput.Trim();
+                        var probed = await VoiceClient.ProbeHostUpdateAsync(SelectedInterface.Address, probeIp, probePort, pwd, _updateCts.Token);
+                        if (probed is { } info)
+                        {
+                            hostOffer = AppUpdater.CheckHostOffer(info.Version, info.FileSize, hostSha256: info.Sha256);
+                            if (hostOffer != null)
+                                _preJoinUpdateHost = (SelectedInterface.Address, probeIp, probePort, pwd);
+                        }
+                    }
+                    catch { /* host offline or wrong password: fall back to GitHub */ }
+                }
+            }
+
+            UpdateInfo? githubOffer = null;
+            string? githubError = null;
+            try
+            {
+                githubOffer = await AppUpdater.CheckGitHubAsync(_updateCts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                githubError = ex.Message;
+            }
+
+            var best = AppUpdater.PickBestUpdate(hostOffer, githubOffer);
+            if (best != null)
+            {
+                AvailableUpdate = best;
+                OnPropertyChanged(nameof(CanInstallUpdate));
+                UpdateStatusText = $"Доступна версия v{best.Version} ({best.SourceLabel}).";
+                if (!silent)
+                    StatusMessage = UpdateStatusText;
+            }
+            else if (!silent)
+            {
+                UpdateStatusText = githubError == null
+                    ? $"Установлена актуальная версия ({CurrentVersionText})."
+                    : $"Не удалось проверить GitHub: {githubError}";
+                StatusMessage = UpdateStatusText;
+            }
+        }
+        finally
+        {
+            IsCheckingUpdates = false;
+        }
+    }
+
+    public async Task DownloadAndInstallUpdateAsync()
+    {
+        var update = _availableUpdate;
+        if (update == null || IsDownloadingUpdate)
+            return;
+
+        IsDownloadingUpdate = true;
+        UpdateProgressPercent = 0;
+        UpdateStatusText = $"Скачивание v{update.Version} ({update.SourceLabel})…";
+        StatusMessage = UpdateStatusText;
+
+        try
+        {
+            string stagedPath = AppUpdater.GetStagingExePath(update.Version);
+            var progress = new Progress<double>(p => _dispatcher.BeginInvoke(() =>
+            {
+                UpdateProgressPercent = Math.Round(p * 100, 1);
+                UpdateStatusText = $"Скачивание v{update.Version}: {UpdateProgressPercent:0}%";
+            }));
+
+            if (update.Source == UpdateSource.HostPc && IsInRoom && _roomServer == null)
+                await _voiceClient.DownloadAppUpdateAsync(stagedPath, progress, _updateCts.Token);
+            else if (update.Source == UpdateSource.HostPc && _preJoinUpdateHost is { } pre)
+                await VoiceClient.DownloadHostUpdateDirectAsync(pre.Bind, pre.Host, pre.Port, pre.Password, stagedPath, progress, _updateCts.Token);
+            else
+                await AppUpdater.DownloadFromGitHubAsync(update, stagedPath, progress, _updateCts.Token);
+
+            if (!AppUpdater.VerifyPeExecutable(stagedPath))
+            {
+                try { System.IO.File.Delete(stagedPath); } catch { }
+                throw new System.IO.InvalidDataException("Скачанный файл повреждён или не является LanVoice.exe.");
+            }
+
+            if (!string.IsNullOrWhiteSpace(update.Sha256) && !AppUpdater.VerifyFileSha256(stagedPath, update.Sha256))
+            {
+                try { System.IO.File.Delete(stagedPath); } catch { }
+                throw new System.IO.InvalidDataException("Контрольная сумма SHA-256 обновления не совпала.");
+            }
+
+            if (update.Source == UpdateSource.HostPc && !AppUpdater.HasValidAuthenticodeSignature(stagedPath))
+            {
+                string actualSha = ReleaseScanner.ComputeFileSha256Hex(stagedPath) ?? "неизвестно";
+                var confirm = MessageBox.Show(
+                    $"Обновление v{update.Version} получено с ПК хоста и не имеет доверенной цифровой подписи.\n\n" +
+                    $"SHA-256:\n{actualSha}\n\nУстановить и перезапустить LanVoice?",
+                    "LanVoice — Проверка обновления",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning,
+                    MessageBoxResult.No);
+                if (confirm != MessageBoxResult.Yes)
+                {
+                    try { System.IO.File.Delete(stagedPath); } catch { }
+                    UpdateStatusText = "Установка неподписанного обновления отменена.";
+                    StatusMessage = UpdateStatusText;
+                    return;
+                }
+            }
+
+            UpdateStatusText = "Установка обновления и перезапуск…";
+            StatusMessage = UpdateStatusText;
+
+            bool restarted = AppUpdater.ApplyUpdateAndRestart(stagedPath);
+            if (!restarted)
+            {
+                UpdateStatusText = $"Обновление скачано: {stagedPath}";
+                StatusMessage = UpdateStatusText;
+                try
+                {
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"/select,\"{stagedPath}\"")
+                    {
+                        UseShellExecute = true
+                    });
+                }
+                catch { }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            UpdateStatusText = "Скачивание обновления отменено.";
+        }
+        catch (Exception ex)
+        {
+            UpdateStatusText = $"Ошибка обновления: {ex.Message}";
+            StatusMessage = UpdateStatusText;
+        }
+        finally
+        {
+            IsDownloadingUpdate = false;
+        }
+    }
+
     public bool PushToTalk
     {
         get => _settings.PushToTalk;
@@ -675,59 +1127,559 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         ? "Нажмите клавишу…"
         : $"Клавиша: {PushToTalkHook.KeyName(_settings.PushToTalkKey)}";
 
+    public string MuteHotkeyText => _isCapturingMuteKey
+        ? "Нажмите клавишу…"
+        : $"Мут микрофона: {PushToTalkHook.KeyName(_settings.MuteHotkey)}";
+
+    public string DeafenHotkeyText => _isCapturingDeafenKey
+        ? "Нажмите клавишу…"
+        : $"Мут звука: {PushToTalkHook.KeyName(_settings.DeafenHotkey)}";
+
+    public bool IsMicTesting
+    {
+        get => _isMicTesting;
+        private set
+        {
+            if (_isMicTesting == value) return;
+            _isMicTesting = value;
+            _audioEngine.MicLoopbackTestEnabled = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(MicTestButtonText));
+        }
+    }
+
+    public string MicTestButtonText => _isMicTesting ? "⏹ Остановить проверку" : "🎙 Прослушать себя";
+
+    public void ToggleMicTest() => IsMicTesting = !IsMicTesting;
+
+    // ---------------- Notifications / Tray / Overlay ----------------
+
+    public IReadOnlyList<string> NotificationModes { get; } = ["Все сообщения", "Только @упоминания", "Выключены"];
+
+    public string SelectedNotificationMode
+    {
+        get => _settings.NotificationMode switch
+        {
+            "MentionsOnly" => "Только @упоминания",
+            "None" => "Выключены",
+            _ => "Все сообщения"
+        };
+        set
+        {
+            _settings.NotificationMode = value switch
+            {
+                "Только @упоминания" => "MentionsOnly",
+                "Выключены" => "None",
+                _ => "All"
+            };
+            SaveSettings();
+            OnPropertyChanged();
+        }
+    }
+
+    public bool DoNotDisturb
+    {
+        get => _settings.DoNotDisturb;
+        set
+        {
+            if (_settings.DoNotDisturb == value) return;
+            _settings.DoNotDisturb = value;
+            SaveSettings();
+            OnPropertyChanged();
+        }
+    }
+
+    public bool MinimizeToTray
+    {
+        get => _settings.MinimizeToTray;
+        set
+        {
+            if (_settings.MinimizeToTray == value) return;
+            _settings.MinimizeToTray = value;
+            SaveSettings();
+            OnPropertyChanged();
+        }
+    }
+
+    public bool OverlayEnabled
+    {
+        get => _settings.OverlayEnabled;
+        set
+        {
+            if (_settings.OverlayEnabled == value) return;
+            _settings.OverlayEnabled = value;
+            SaveSettings();
+            OnPropertyChanged();
+            OverlayToggled?.Invoke(value);
+        }
+    }
+
+    public bool ShouldShowToast(bool isMention)
+    {
+        if (DoNotDisturb || IsWindowActive())
+            return false;
+        return _settings.NotificationMode switch
+        {
+            "None" => false,
+            "MentionsOnly" => isMention,
+            _ => true
+        };
+    }
+
+    // ---------------- Shared Room Music ----------------
+
+    public double MusicVolumePercent
+    {
+        get => _settings.MusicVolumePercent;
+        set
+        {
+            double clamped = Math.Clamp(value, 0, 200);
+            _settings.MusicVolumePercent = clamped;
+            if (_settings.MusicMuted && clamped > 0.5)
+                IsMusicMuted = false;
+            ApplyMusicPlayerVolume();
+            SaveSettings();
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(MusicVolumeLabel));
+            OnPropertyChanged(nameof(MusicMuteIcon));
+        }
+    }
+
+    public string MusicVolumeLabel => $"{Math.Round(_settings.MusicVolumePercent)}%";
+
+    public bool IsMusicMuted
+    {
+        get => _settings.MusicMuted;
+        set
+        {
+            if (_settings.MusicMuted == value) return;
+            _settings.MusicMuted = value;
+            if (value)
+            {
+                lock (_musicPlayerLock)
+                {
+                    _musicPlayer?.Dispose();
+                    _musicPlayer = null;
+                }
+            }
+            else
+            {
+                ApplyMusicPlayerVolume();
+            }
+            SaveSettings();
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(MusicMuteIcon));
+        }
+    }
+
+    public string MusicMuteIcon => _settings.MusicMuted || _settings.MusicVolumePercent < 0.5 ? "🔇" : "🎵";
+
+    public bool MusicAutoDucking
+    {
+        get => _settings.MusicAutoDucking;
+        set
+        {
+            if (_settings.MusicAutoDucking == value) return;
+            _settings.MusicAutoDucking = value;
+            SaveSettings();
+            OnPropertyChanged();
+        }
+    }
+
+    public string MusicUrlInput
+    {
+        get => _musicUrlInput;
+        set { _musicUrlInput = value; OnPropertyChanged(); }
+    }
+
+    public bool HasMusicTrack => _musicState?.CurrentTrack != null;
+    public bool IsMusicHost => _musicHost != null;
+    public bool IsMusicWaveEnabled => _musicState?.IsWaveEnabled == true;
+    public string MusicWaveButtonText => IsMusicWaveEnabled ? "🌊 Волна: ВКЛ" : "🌊 Волна";
+    public string MusicTrackTitle => _musicState?.CurrentTrack?.Title ?? "Ничего не играет";
+    public string MusicTrackSubtitle => _musicState?.CurrentTrack is { } t
+        ? (_musicState.IsLiveWindowCapture
+            ? $"Захват окна · {t.AddedBy} (у каждого своя громкость)"
+            : $"Заказал: {t.AddedBy} · {FormatTime(_musicState.PositionSeconds)} / {FormatTime(t.DurationSeconds)}")
+        : "Название трека, ссылка YouTube / Яндекс или «🎧 Из окна»";
+    public string MusicNowPlayingShort => _musicState?.CurrentTrack is { } t ? $"🎵 {t.Title}" : "";
+    public double MusicProgressPercent => _musicState?.CurrentTrack is { DurationSeconds: > 0 } t
+        ? Math.Clamp(_musicState.PositionSeconds / t.DurationSeconds * 100.0, 0, 100)
+        : 0;
+    public string MusicPlayPauseIcon => _musicState?.IsPlaying == true ? "⏸" : "▶";
+    public string MusicQueueCountText => MusicQueue.Count > 0 ? $"В очереди: {MusicQueue.Count}" : "";
+    public bool HasMusicQueue => MusicQueue.Count > 0;
+
+    public async Task ToggleMusicWaveAsync()
+    {
+        if (!IsInRoom) return;
+        try { await _voiceClient.SendMusicCommandAsync("toggle_wave"); }
+        catch { }
+    }
+
+    public List<CaptureTarget> GetOpenWindowTargets() =>
+        CaptureCatalog.Enumerate().Where(t => t.IsWindow).ToList();
+
+    public async Task StartWindowMusicCaptureAsync(CaptureTarget windowTarget)
+    {
+        if (_musicHost == null)
+        {
+            StatusMessage = "Захват музыки из окна доступен хосту комнаты.";
+            return;
+        }
+        await _musicHost.StartWindowCaptureAsync(windowTarget, RoomServer.NormalizeNickname(_nickname, "Хост"));
+    }
+
+    private static string FormatTime(double sec)
+    {
+        if (sec <= 0 || double.IsNaN(sec)) return "0:00";
+        var ts = TimeSpan.FromSeconds(sec);
+        return ts.TotalHours >= 1 ? ts.ToString(@"h\:mm\:ss") : ts.ToString(@"m\:ss");
+    }
+
+    public void ToggleMusicMute() => IsMusicMuted = !IsMusicMuted;
+
+    public async Task AddMusicUrlAsync()
+    {
+        string url = MusicUrlInput.Trim();
+        if (string.IsNullOrWhiteSpace(url) || !IsInRoom)
+            return;
+        MusicUrlInput = "";
+        try { await _voiceClient.SendMusicCommandAsync("add_url", url); }
+        catch (Exception ex) { StatusMessage = $"Ошибка музыки: {ex.Message}"; }
+    }
+
+    public async Task AddMusicFileAsync(string filePath)
+    {
+        if (!IsInRoom || string.IsNullOrWhiteSpace(filePath))
+            return;
+        try
+        {
+            if (_musicHost != null)
+            {
+                _musicHost.EnqueueFile(filePath, null, RoomServer.NormalizeNickname(_nickname, "Хост"));
+            }
+            else
+            {
+                StatusMessage = $"Загрузка трека {System.IO.Path.GetFileName(filePath)}…";
+                await _voiceClient.UploadMusicFileAsync(filePath, null, CancellationToken.None);
+                StatusMessage = "Трек добавлен в очередь комнаты.";
+            }
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"Не удалось добавить трек: {ex.Message}";
+        }
+    }
+
+    public async Task ToggleMusicPlayPauseAsync()
+    {
+        if (!IsInRoom) return;
+        try { await _voiceClient.SendMusicCommandAsync("play_pause"); }
+        catch { }
+    }
+
+    public async Task SkipMusicAsync()
+    {
+        if (!IsInRoom) return;
+        try { await _voiceClient.SendMusicCommandAsync("skip"); }
+        catch { }
+    }
+
+    public async Task StopMusicAsync()
+    {
+        if (!IsInRoom) return;
+        try { await _voiceClient.SendMusicCommandAsync("stop"); }
+        catch { }
+    }
+
+    public async Task RemoveMusicTrackAsync(string trackId)
+    {
+        if (!IsInRoom || string.IsNullOrWhiteSpace(trackId)) return;
+        try { await _voiceClient.SendMusicCommandAsync("remove", trackId); }
+        catch { }
+    }
+
+    private readonly object _musicPlayerLock = new();
+
+    private void StartMusicSubscriber()
+    {
+        StopMusicSubscriber();
+        OnPropertyChanged(nameof(IsMusicHost));
+        var cts = new CancellationTokenSource();
+        _musicSubCts = cts;
+        _ = Task.Run(async () =>
+        {
+            while (!cts.IsCancellationRequested && _voiceClient.IsConnected)
+            {
+                try
+                {
+                    await _voiceClient.SubscribeMusicAsync(OnMusicOpusPacket, cts.Token);
+                }
+                catch (OperationCanceledException) { break; }
+                catch
+                {
+                    try { await Task.Delay(1500, cts.Token); }
+                    catch (OperationCanceledException) { break; }
+                }
+            }
+        }, CancellationToken.None);
+    }
+
+    private void OnMusicOpusPacket(byte[] pkt)
+    {
+        if (_settings.MusicMuted || _isDeafened)
+            return;
+
+        // Lazy-create StreamAudioPlayer only when music is actually playing (0 RAM when idle).
+        StreamAudioPlayer? player;
+        lock (_musicPlayerLock)
+        {
+            player = _musicPlayer;
+            if (player == null)
+            {
+                player = new StreamAudioPlayer(_selectedOutputDevice?.Id);
+                player.Volume = (float)(_settings.MusicVolumePercent / 100.0) * _currentDuckFactor;
+                player.Muted = _settings.MusicMuted || _isDeafened;
+                _musicPlayer = player;
+            }
+        }
+        player.Push(pkt);
+    }
+
+    private void StopMusicSubscriber()
+    {
+        try { _musicSubCts?.Cancel(); } catch { }
+        _musicSubCts?.Dispose();
+        _musicSubCts = null;
+        lock (_musicPlayerLock)
+        {
+            _musicPlayer?.Dispose();
+            _musicPlayer = null;
+        }
+        _musicState = null;
+        if (_dispatcher.CheckAccess())
+        {
+            MusicQueue.Clear();
+            OnPropertyChanged(nameof(IsMusicHost));
+            NotifyMusicStateChanged();
+        }
+    }
+
+    private void ApplyMusicState(MusicStateInfo state)
+    {
+        _musicState = state;
+        MusicQueue.Clear();
+        foreach (var t in state.Queue)
+            MusicQueue.Add(t);
+        if (state.CurrentTrack == null)
+        {
+            lock (_musicPlayerLock)
+            {
+                _musicPlayer?.Dispose();
+                _musicPlayer = null;
+            }
+        }
+        else if (state.IsPaused)
+        {
+            lock (_musicPlayerLock)
+                _musicPlayer?.Clear();
+        }
+        NotifyMusicStateChanged();
+    }
+
+    private void NotifyMusicStateChanged()
+    {
+        OnPropertyChanged(nameof(HasMusicTrack));
+        OnPropertyChanged(nameof(IsMusicHost));
+        OnPropertyChanged(nameof(IsMusicWaveEnabled));
+        OnPropertyChanged(nameof(MusicWaveButtonText));
+        OnPropertyChanged(nameof(MusicTrackTitle));
+        OnPropertyChanged(nameof(MusicTrackSubtitle));
+        OnPropertyChanged(nameof(MusicNowPlayingShort));
+        OnPropertyChanged(nameof(MusicProgressPercent));
+        OnPropertyChanged(nameof(MusicPlayPauseIcon));
+        OnPropertyChanged(nameof(MusicQueueCountText));
+        OnPropertyChanged(nameof(HasMusicQueue));
+    }
+
+    private void UpdateMusicAutoDucking()
+    {
+        if (_musicPlayer == null)
+            return;
+        bool someoneSpeaking = _settings.MusicAutoDucking && Participants.Any(p => p.IsSpeaking);
+        if (!someoneSpeaking && _currentDuckFactor >= 0.999f)
+            return;
+        float target = someoneSpeaking ? 0.35f : 1.0f;
+        _currentDuckFactor += (target - _currentDuckFactor) * (someoneSpeaking ? 0.35f : 0.12f);
+        if (!someoneSpeaking && _currentDuckFactor > 0.999f)
+            _currentDuckFactor = 1.0f;
+        ApplyMusicPlayerVolume();
+    }
+
+    private void ApplyMusicPlayerVolume()
+    {
+        lock (_musicPlayerLock)
+        {
+            if (_musicPlayer == null)
+                return;
+            _musicPlayer.Muted = _settings.MusicMuted || _isDeafened;
+            _musicPlayer.Volume = (float)(_settings.MusicVolumePercent / 100.0) * _currentDuckFactor;
+        }
+    }
+
+    // ---------------- Soundboard ----------------
+
+    public double SoundboardVolumePercent
+    {
+        get => _settings.SoundboardVolumePercent;
+        set
+        {
+            double clamped = Math.Clamp(value, 0, 200);
+            _settings.SoundboardVolumePercent = clamped;
+            Soundboard.Volume = (float)(clamped / 100.0);
+            if (_settings.SoundboardMuted && clamped > 0.5)
+                IsSoundboardMuted = false;
+            SaveSettings();
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(SoundboardVolumeLabel));
+            OnPropertyChanged(nameof(SoundboardMuteIcon));
+        }
+    }
+
+    public string SoundboardVolumeLabel => $"{Math.Round(_settings.SoundboardVolumePercent)}%";
+
+    public bool IsSoundboardMuted
+    {
+        get => _settings.SoundboardMuted;
+        set
+        {
+            if (_settings.SoundboardMuted == value) return;
+            _settings.SoundboardMuted = value;
+            Soundboard.Muted = value;
+            SaveSettings();
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(SoundboardMuteIcon));
+        }
+    }
+
+    public string SoundboardMuteIcon => _settings.SoundboardMuted || _settings.SoundboardVolumePercent < 0.5 ? "🔇" : "🔊";
+
+    public void ToggleSoundboardMute() => IsSoundboardMuted = !IsSoundboardMuted;
+
+    public async Task PlaySoundboardClipAsync(SoundboardClip clip)
+    {
+        if (!_isDeafened)
+            Soundboard.PlayLocalFile(clip.FilePath);
+        if (!IsInRoom)
+            return;
+        try
+        {
+            var packet = Soundboard.EncodeForNetwork(clip, _voiceClient.LocalPeerId, RoomServer.NormalizeNickname(_nickname, "Гость"));
+            await _voiceClient.SendSoundboardClipAsync(packet);
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"Саундборд: {ex.Message}";
+        }
+    }
+
+    private void OnRemoteSoundboardPlayed(SoundboardClipPacket clip)
+    {
+        if (_isDeafened || _settings.SoundboardMuted)
+            return;
+        Soundboard.PlayRemotePacket(clip);
+        StatusMessage = $"🔊 {clip.FromNickname} включил звук: {clip.ClipName}";
+    }
+
     private void EnablePushToTalk(bool enabled)
     {
         _voiceClient.PushToTalkEnabled = enabled;
         _voiceClient.PushToTalkPressed = false;
-        if (enabled)
+        EnsureGlobalHookState();
+    }
+
+    private void EnsureGlobalHookState()
+    {
+        bool needHook = _settings.PushToTalk || _settings.MuteHotkey != 0 || _settings.DeafenHotkey != 0 ||
+                        _isCapturingPttKey || _isCapturingMuteKey || _isCapturingDeafenKey;
+        if (needHook)
         {
             if (_pttHook == null)
             {
                 try
                 {
-                    _pttHook = new PushToTalkHook { KeyCode = _settings.PushToTalkKey };
+                    _pttHook = new PushToTalkHook();
                     _pttHook.PressedChanged += pressed => _voiceClient.PushToTalkPressed = pressed;
+                    _pttHook.MuteHotkeyPressed += () => _dispatcher.BeginInvoke(async () => await ToggleMuteAsync());
+                    _pttHook.DeafenHotkeyPressed += () => _dispatcher.BeginInvoke(ToggleDeafen);
                 }
                 catch (Exception ex)
                 {
                     StatusMessage = ex.Message;
+                    return;
                 }
             }
+            _pttHook.PushToTalkEnabled = _settings.PushToTalk;
+            _pttHook.KeyCode = _settings.PushToTalkKey;
+            _pttHook.MuteHotkey = _settings.MuteHotkey;
+            _pttHook.DeafenHotkey = _settings.DeafenHotkey;
         }
-        else if (!_isCapturingPttKey)
+        else if (_pttHook != null)
         {
-            _pttHook?.Dispose();
+            _pttHook.Dispose();
             _pttHook = null;
         }
     }
 
     public void BeginPushToTalkKeyCapture()
     {
-        if (_pttHook == null)
-        {
-            try { _pttHook = new PushToTalkHook { KeyCode = _settings.PushToTalkKey }; }
-            catch (Exception ex) { StatusMessage = ex.Message; return; }
-            _pttHook.PressedChanged += pressed => _voiceClient.PushToTalkPressed = pressed;
-        }
-
         _isCapturingPttKey = true;
+        EnsureGlobalHookState();
         OnPropertyChanged(nameof(PushToTalkKeyText));
+        if (_pttHook == null) { _isCapturingPttKey = false; OnPropertyChanged(nameof(PushToTalkKeyText)); return; }
         _pttHook.CaptureNextKey = vk => _dispatcher.BeginInvoke(() =>
         {
             _isCapturingPttKey = false;
-            if (vk != 0x1B) // Esc cancels
+            if (vk != 0x1B)
             {
                 _settings.PushToTalkKey = vk;
                 SaveSettings();
-                if (_pttHook != null)
-                    _pttHook.KeyCode = vk;
             }
-            if (!PushToTalk)
-            {
-                _pttHook?.Dispose();
-                _pttHook = null;
-            }
+            EnsureGlobalHookState();
             OnPropertyChanged(nameof(PushToTalkKeyText));
+        });
+    }
+
+    public void BeginMuteHotkeyCapture()
+    {
+        _isCapturingMuteKey = true;
+        EnsureGlobalHookState();
+        OnPropertyChanged(nameof(MuteHotkeyText));
+        if (_pttHook == null) { _isCapturingMuteKey = false; OnPropertyChanged(nameof(MuteHotkeyText)); return; }
+        _pttHook.CaptureNextKey = vk => _dispatcher.BeginInvoke(() =>
+        {
+            _isCapturingMuteKey = false;
+            _settings.MuteHotkey = vk == 0x1B ? 0 : vk; // Esc clears hotkey
+            SaveSettings();
+            EnsureGlobalHookState();
+            OnPropertyChanged(nameof(MuteHotkeyText));
+        });
+    }
+
+    public void BeginDeafenHotkeyCapture()
+    {
+        _isCapturingDeafenKey = true;
+        EnsureGlobalHookState();
+        OnPropertyChanged(nameof(DeafenHotkeyText));
+        if (_pttHook == null) { _isCapturingDeafenKey = false; OnPropertyChanged(nameof(DeafenHotkeyText)); return; }
+        _pttHook.CaptureNextKey = vk => _dispatcher.BeginInvoke(() =>
+        {
+            _isCapturingDeafenKey = false;
+            _settings.DeafenHotkey = vk == 0x1B ? 0 : vk; // Esc clears hotkey
+            SaveSettings();
+            EnsureGlobalHookState();
+            OnPropertyChanged(nameof(DeafenHotkeyText));
         });
     }
 
@@ -736,7 +1688,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public CaptureTarget? SelectedCaptureTarget
     {
         get => _selectedCaptureTarget;
-        set { _selectedCaptureTarget = value; OnPropertyChanged(); }
+        set { _selectedCaptureTarget = value; OnPropertyChanged(); OnPropertyChanged(nameof(CanShareWindowAudioOnly)); }
     }
 
     public SharePreset SelectedPreset
@@ -764,8 +1716,23 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             _settings.ShareAudio = value;
             SaveSettings();
             OnPropertyChanged();
+            OnPropertyChanged(nameof(CanShareWindowAudioOnly));
         }
     }
+
+    public bool ShareWindowAudioOnly
+    {
+        get => _settings.ShareWindowAudioOnly;
+        set
+        {
+            if (_settings.ShareWindowAudioOnly == value) return;
+            _settings.ShareWindowAudioOnly = value;
+            SaveSettings();
+            OnPropertyChanged();
+        }
+    }
+
+    public bool CanShareWindowAudioOnly => SelectedCaptureTarget?.IsWindow == true && ShareAudio && IsNotSharing;
 
     public double StreamVolumePercent
     {
@@ -856,10 +1823,16 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             {
                 try
                 {
+                    uint? targetPid = _settings.ShareWindowAudioOnly && target.IsWindow
+                        ? CaptureCatalog.GetWindowProcessId(target.Window)
+                        : null;
                     _shareAudio = await StreamAudioCapture.StartAsync(
                         packet => session.TrySendAudio(packet),
-                        err => _dispatcher.BeginInvoke(() => StatusMessage = err));
-                    StatusMessage = $"Идёт трансляция со звуком: {target.DisplayName}";
+                        err => _dispatcher.BeginInvoke(() => StatusMessage = err),
+                        includeProcessId: targetPid);
+                    StatusMessage = targetPid != null
+                        ? $"Идёт трансляция (только звук окна): {target.DisplayName}"
+                        : $"Идёт трансляция со звуком: {target.DisplayName}";
                 }
                 catch (Exception ex)
                 {
@@ -1030,6 +2003,15 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             FocusedStream = null;
         if (ActiveInlineStreams.Remove(stream))
             stream.Dispose();
+    }
+
+    public void PopOutInlineStream(InlineStreamViewItem? stream)
+    {
+        if (stream == null)
+            return;
+        ushort peerId = stream.PeerId;
+        CloseInlineStream(stream);
+        OpenStreamWindow(peerId);
     }
 
     private void CloseAllInlineStreams()
@@ -1207,32 +2189,41 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                         // Check if another peer already took over and is broadcasting on the same port.
                         var discovered = DiscoveredRooms.FirstOrDefault(r =>
                             r.IsCompatible && r.Port == target.Port && !r.Address.Equals(target.Bind));
-                        if (discovered != null && await TryReconnectToEndpointAsync(target.Bind, discovered.Address, discovered.Port, target.Password, cts.Token))
+                        if (discovered != null)
                         {
-                            _lastJoin = (target.Bind, discovered.Address, discovered.Port, target.Password);
-                            StatusMessage = $"Комната перенесена к новому хосту ({discovered.HostNickname}).";
-                            return;
+                            var discoveredBind = InterfaceSelector.PickFor(discovered.Address, Interfaces)?.Address ?? target.Bind;
+                            if (await TryReconnectToEndpointAsync(discoveredBind, discovered.Address, discovered.Port, target.Password, cts.Token))
+                            {
+                                _lastJoin = (discoveredBind, discovered.Address, discovered.Port, target.Password);
+                                StatusMessage = $"Комната перенесена к новому хосту ({discovered.HostNickname}).";
+                                return;
+                            }
                         }
 
                         // Deterministic election: rank 0 becomes host on attempt 3, rank 1 on attempt 5, etc.
                         int activeRank = Math.Min((attempt - 3) / 2, migrationCandidates!.Count - 1);
+                        int maxProbeRank = myRank >= 0 ? Math.Min(activeRank, myRank - 1) : activeRank;
+                        for (int r = 0; r <= maxProbeRank; r++)
+                        {
+                            var candidate = migrationCandidates[r];
+                            if (!string.IsNullOrWhiteSpace(candidate.EndpointIp) &&
+                                IPAddress.TryParse(candidate.EndpointIp, out var candIp) &&
+                                !candIp.Equals(target.Host))
+                            {
+                                var probeBind = InterfaceSelector.PickFor(candIp, Interfaces)?.Address ?? target.Bind;
+                                if (await TryReconnectToEndpointAsync(probeBind, candIp, target.Port, target.Password, cts.Token))
+                                {
+                                    _lastJoin = (probeBind, candIp, target.Port, target.Password);
+                                    StatusMessage = "Хост отключился — подключено к новому хосту комнаты.";
+                                    return;
+                                }
+                            }
+                        }
+
                         if (myRank >= 0 && myRank <= activeRank)
                         {
                             if (await TryPromoteSelfToHostAsync(target.Bind, target.Port, target.Password))
                                 return;
-                        }
-                        else
-                        {
-                            var elected = migrationCandidates[activeRank];
-                            if (!string.IsNullOrWhiteSpace(elected.EndpointIp) &&
-                                IPAddress.TryParse(elected.EndpointIp, out var electedIp) &&
-                                !electedIp.Equals(target.Host) &&
-                                await TryReconnectToEndpointAsync(target.Bind, electedIp, target.Port, target.Password, cts.Token))
-                            {
-                                _lastJoin = (target.Bind, electedIp, target.Port, target.Password);
-                                StatusMessage = "Хост отключился — подключено к новому хосту комнаты.";
-                                return;
-                            }
                         }
                     }
                 }
@@ -1276,6 +2267,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 ? "🔒 AES-256-GCM · Шифрование активно"
                 : "🔒 AES-256-GCM · Защищено паролем";
             IsInRoom = true;
+            StartMusicSubscriber();
+            CheckHostUpdateOffer();
             StatusMessage = restarted
                 ? "Связь восстановлена. Хост перезапустил комнату: старые файлы из чата больше недоступны."
                 : "Связь восстановлена.";
@@ -1309,11 +2302,28 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         {
             string roomPassword = password ?? string.Empty;
             PrepareParticipantTracking();
-            _roomServer = new RoomServer(bind, port, password: roomPassword);
-            await _roomServer.StartAsync();
+            _roomServer = new RoomServer(bind, port, password: roomPassword)
+            {
+                ReleaseProvider = ResolveHostRelease
+            };
+            try
+            {
+                await _roomServer.StartAsync();
+            }
+            catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse && port != 0)
+            {
+                await _roomServer.DisposeAsync();
+                _roomServer = new RoomServer(bind, 0, password: roomPassword)
+                {
+                    ReleaseProvider = ResolveHostRelease
+                };
+                await _roomServer.StartAsync();
+            }
+            _musicHost = CreateMusicHost(_roomServer);
             Chat.IsHost = true;
             await _voiceClient.ConnectLocalAsync(_roomServer, Nickname);
             Chat.EnterRoom(_voiceClient.RoomId);
+            StartMusicSubscriber();
 
             string addr = $"{bind}:{_roomServer.BoundPort}";
             _connectedTargetDisplay = "";
@@ -1406,6 +2416,178 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         OnPropertyChanged(nameof(SelectedOutputDevice));
     }
 
+    private string _newChannelNameInput = "";
+
+    public string NewChannelNameInput
+    {
+        get => _newChannelNameInput;
+        set { _newChannelNameInput = value; OnPropertyChanged(); }
+    }
+
+    public bool CanDragParticipant(ParticipantViewItem? participant) =>
+        participant != null && IsInRoom && (_roomServer != null || participant.IsLocal);
+
+    public async Task CreateChannelAsync(string? customName = null)
+    {
+        if (!IsInRoom) return;
+        string name = (customName ?? _newChannelNameInput).Trim();
+        NewChannelNameInput = "";
+        try
+        {
+            await _voiceClient.CreateChannelAsync(name);
+            PlaySound(SoundEffect.RoomJoined);
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"Не удалось создать канал: {ex.Message}";
+        }
+    }
+
+    public async Task JoinChannelAsync(int channelId)
+    {
+        if (!IsInRoom || _voiceClient.LocalChannelId == channelId) return;
+        try
+        {
+            await _voiceClient.JoinChannelAsync(channelId);
+            PlaySound(SoundEffect.RoomJoined);
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"Не удалось перейти в канал: {ex.Message}";
+        }
+    }
+
+    public async Task MovePeerToChannelAsync(ushort peerId, int channelId)
+    {
+        if (!IsInRoom) return;
+        try
+        {
+            await _voiceClient.MovePeerToChannelAsync(peerId, channelId);
+            PlaySound(SoundEffect.PeerJoined);
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"Не удалось переместить участника: {ex.Message}";
+        }
+    }
+
+    public async Task RenameChannelAsync(int channelId, string newName)
+    {
+        if (!IsInRoom || string.IsNullOrWhiteSpace(newName)) return;
+        try
+        {
+            await _voiceClient.RenameChannelAsync(channelId, newName.Trim());
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"Не удалось переименовать канал: {ex.Message}";
+        }
+    }
+
+    public async Task DeleteChannelAsync(int channelId)
+    {
+        if (!IsInRoom || channelId == 1) return;
+        try
+        {
+            await _voiceClient.DeleteChannelAsync(channelId);
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"Не удалось удалить канал: {ex.Message}";
+        }
+    }
+
+    private void RefreshVoiceChannels()
+    {
+        if (!IsInRoom)
+        {
+            VoiceChannels.Clear();
+            return;
+        }
+
+        bool isHost = _roomServer != null;
+        int localCh = _voiceClient.LocalChannelId;
+        var serverChannels = _voiceClient.GetChannels();
+        var byId = serverChannels.ToDictionary(c => c.ChannelId);
+
+        for (int i = VoiceChannels.Count - 1; i >= 0; i--)
+        {
+            if (!byId.ContainsKey(VoiceChannels[i].ChannelId))
+                VoiceChannels.RemoveAt(i);
+        }
+
+        foreach (var ch in serverChannels)
+        {
+            var item = VoiceChannels.FirstOrDefault(v => v.ChannelId == ch.ChannelId);
+            if (item == null)
+            {
+                item = new VoiceChannelViewItem(ch.ChannelId, ch.Name, ch.IsDefault);
+                VoiceChannels.Add(item);
+            }
+            item.Name = ch.Name;
+            item.IsCurrentChannel = ch.ChannelId == localCh;
+            item.CanRename = isHost || !ch.IsDefault;
+            item.CanDelete = isHost && !ch.IsDefault;
+
+            var members = Participants.Where(p => p.ChannelId == ch.ChannelId).ToList();
+            for (int m = item.Members.Count - 1; m >= 0; m--)
+            {
+                if (!members.Contains(item.Members[m]))
+                    item.Members.RemoveAt(m);
+            }
+            foreach (var p in members)
+            {
+                if (!item.Members.Contains(p))
+                    item.Members.Add(p);
+            }
+        }
+        SyncCurrentChannelParticipants();
+    }
+
+    private void SyncCurrentChannelParticipants()
+    {
+        if (!IsInRoom)
+        {
+            CurrentChannelParticipants.Clear();
+            return;
+        }
+        int localCh = _voiceClient.LocalChannelId;
+        var inChannel = Participants.Where(p => p.ChannelId == localCh).ToList();
+        for (int i = CurrentChannelParticipants.Count - 1; i >= 0; i--)
+        {
+            if (!inChannel.Contains(CurrentChannelParticipants[i]))
+                CurrentChannelParticipants.RemoveAt(i);
+        }
+        foreach (var p in inChannel)
+        {
+            if (!CurrentChannelParticipants.Contains(p))
+                CurrentChannelParticipants.Add(p);
+        }
+    }
+
+    private RoomMusicHost CreateMusicHost(RoomServer server)
+    {
+        return new RoomMusicHost(server, msg => _dispatcher.BeginInvoke(() => StatusMessage = msg))
+        {
+            ConfirmYtDlpDownload = () =>
+            {
+                if (Environment.GetEnvironmentVariable("LANVOICE_DISABLE_TRAY") == "1" ||
+                    !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("LANVOICE_SETTINGS_PATH")))
+                {
+                    return false;
+                }
+                return _dispatcher.Invoke(() =>
+                    MessageBox.Show(
+                        "Гость запросил трек по ссылке/поиску, но yt-dlp.exe не установлен.\n" +
+                        "Скачать официальный yt-dlp.exe с GitHub (с проверкой SHA-256)?",
+                        "LanVoice — Музыка",
+                        MessageBoxButton.YesNo,
+                        MessageBoxImage.Question,
+                        MessageBoxResult.No) == MessageBoxResult.Yes);
+            }
+        };
+    }
+
     // ---------------- Room lifecycle ----------------
 
     public async Task CreateRoomAsync()
@@ -1436,11 +2618,16 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 Chat.ResetForNewRoom();
                 PrepareParticipantTracking();
                 string roomPassword = HostPasswordInput.Trim();
-                _roomServer = new RoomServer(SelectedInterface.Address, port, password: roomPassword);
+                _roomServer = new RoomServer(SelectedInterface.Address, port, password: roomPassword)
+                {
+                    ReleaseProvider = ResolveHostRelease
+                };
                 await _roomServer.StartAsync();
+                _musicHost = CreateMusicHost(_roomServer);
                 Chat.IsHost = true;
                 await _voiceClient.ConnectLocalAsync(_roomServer, Nickname);
                 Chat.EnterRoom(_voiceClient.RoomId);
+                StartMusicSubscriber();
 
                 string addr = $"{SelectedInterface.Address}:{_roomServer.BoundPort}";
                 _connectedTargetDisplay = "";
@@ -1538,6 +2725,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                     : "🔒 AES-256-GCM · Защищено паролем";
                 RoomBadgeText = $"Подключено к {_connectedTargetDisplay} (пинг: 0 мс)";
                 IsInRoom = true;
+                StartMusicSubscriber();
+                CheckHostUpdateOffer();
                 StatusMessage = "Защищённое соединение установлено (AES-256-GCM).";
                 PlaySound(SoundEffect.RoomJoined);
             }
@@ -1598,6 +2787,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         bool next = !IsDeafened;
         _voiceClient.SetDeafened(next);
         IsDeafened = next;
+        ApplyMusicPlayerVolume();
         PlaySound(next ? SoundEffect.Mute : SoundEffect.Unmute);
     }
 
@@ -1639,9 +2829,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     private void PlaySound(SoundEffect effect)
     {
-        // Deafened users hear nothing, chimes included (as in Discord).
-        if (!_isDeafened || effect is SoundEffect.Mute or SoundEffect.Unmute)
-            _audioEngine.Sfx.Play(effect);
+        // Deafened or DND users hear no notification chimes (mute/unmute feedback still plays).
+        if ((_isDeafened || _settings.DoNotDisturb) && effect is not (SoundEffect.Mute or SoundEffect.Unmute))
+            return;
+        _audioEngine.Sfx.Play(effect);
     }
 
     private List<(ushort PeerId, string? EndpointIp)> _lastMigrationCandidates = [];
@@ -1673,6 +2864,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private async Task CleanupRoomAsync(bool clearShareIntent = true)
     {
         StopBeacon();
+        StopMusicSubscriber();
+        if (_musicHost != null)
+        {
+            await _musicHost.DisposeAsync();
+            _musicHost = null;
+        }
         await StopShareAsync(clearIntent: clearShareIntent);
         if (_dispatcher.CheckAccess())
             CloseAllViewers();
@@ -1694,6 +2891,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         if (_dispatcher.CheckAccess())
         {
             Participants.Clear();
+            CurrentChannelParticipants.Clear();
+            VoiceChannels.Clear();
             LiveStreams.Clear();
         }
     }
@@ -1753,6 +2952,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 existing.IsStreaming = snap.IsStreaming;
                 existing.StreamViewers = snap.StreamViewers;
                 existing.AvatarBase64 = snap.AvatarBase64;
+                existing.ChannelId = snap.ChannelId;
             }
             else
             {
@@ -1775,6 +2975,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
 
         SyncLiveStreams();
+        RefreshVoiceChannels();
         Chat.MentionNames = Participants.Where(p => !p.IsLocal).Select(p => p.Nickname).ToList();
         Chat.SyncPeerAvatars(snapshots);
     }
@@ -1811,7 +3012,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private void UpdateRoomBanner(int rtt)
     {
         if (_roomServer == null && IsInRoom && !string.IsNullOrEmpty(_connectedTargetDisplay))
-            RoomBadgeText = $"Подключено к {_connectedTargetDisplay} (пинг: {rtt} мс)";
+        {
+            string dot = rtt < 60 ? "🟢" : rtt <= 150 ? "🟡" : "🔴";
+            RoomBadgeText = $"{dot} {_connectedTargetDisplay} ({rtt} мс)";
+        }
     }
 
     private static bool TryParseHostPort(string raw, int defaultPort, out IPAddress? ip, out int port)
@@ -1934,12 +3138,17 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
         if (_dispatcher.CheckAccess())
             StopTimersAndFlushSettings();
+        _updateCts.Cancel();
+        _updateCts.Dispose();
         _reconnectCts?.Cancel();
         StopBeacon();
         if (_roomListener != null)
             await _roomListener.DisposeAsync();
         await StopShareAsync();
         _audioEngine.Dispose();
+        Soundboard.Dispose();
+        Gifs.Dispose();
+        Chat.Dispose();
 
         bool lockAcquired = false;
         try

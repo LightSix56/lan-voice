@@ -7,7 +7,8 @@ public sealed record LocalJoinResult(
     uint SessionToken,
     List<PeerInfo> Peers,
     string RoomId = "",
-    IReadOnlyList<ChatMessageInfo>? ChatHistory = null);
+    IReadOnlyList<ChatMessageInfo>? ChatHistory = null,
+    IReadOnlyList<VoiceChannelInfo>? Channels = null);
 
 public interface ILocalStreamPublisher : IDisposable
 {
@@ -28,4 +29,5 @@ public interface ILocalServerBridge
     Stream OpenLocalFile(string fileId, out long size);
     ILocalStreamPublisher StartLocalStream();
     IDisposable SubscribeLocalStream(ushort publisherPeerId, Action<byte[]> onFrame, Action onEnded);
+    IDisposable SubscribeLocalMusic(Action<byte[]> onOpusPacket);
 }

@@ -25,7 +25,7 @@ public sealed class InlineStreamViewItem : INotifyPropertyChanged, IDisposable
     private readonly Stopwatch _fpsClock = Stopwatch.StartNew();
     private readonly object _decoderLock = new();
     private readonly object _frameLock = new();
-    private readonly List<byte[]> _spareBgra = new(3);
+    private readonly List<byte[]> _spareBgra = new(1);
     private readonly CancellationTokenSource _watchCts = new();
 
     private H264VideoDecoder? _h264Decoder;
@@ -144,6 +144,14 @@ public sealed class InlineStreamViewItem : INotifyPropertyChanged, IDisposable
 
     public void ToggleMute() => IsMuted = !IsMuted;
 
+    public void SwitchOutputDevice(string? deviceId)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            return;
+        _audio.SwitchOutputDevice(deviceId);
+        OnPropertyChanged(nameof(MuteIcon));
+    }
+
     private ParticipantViewItem? FindMatchingLiveStream(ushort peerId, string targetNick) =>
         _vm.LiveStreams.FirstOrDefault(p => p.PeerId == peerId)
         ?? _vm.LiveStreams.FirstOrDefault(p => string.Equals(p.Nickname, targetNick, StringComparison.OrdinalIgnoreCase));
@@ -193,6 +201,10 @@ public sealed class InlineStreamViewItem : INotifyPropertyChanged, IDisposable
                         await _dispatcher.InvokeAsync(() => PeerId = peerId);
                         continue;
                     }
+
+                    // Stream actually ended while retrying: close the inline tile cleanly.
+                    await _dispatcher.InvokeAsync(() => _onEnded(this));
+                    return;
                 }
 
                 await _dispatcher.InvokeAsync(() =>
@@ -208,6 +220,13 @@ public sealed class InlineStreamViewItem : INotifyPropertyChanged, IDisposable
 
             if (receivedFrame)
                 retry = 0;
+
+            // Allow PeerStreamChanged on the UI dispatcher to update LiveStreams first.
+            try { await Task.Delay(150, ct); }
+            catch (OperationCanceledException) { return; }
+
+            if (ct.IsCancellationRequested || Volatile.Read(ref _disposed) != 0)
+                return;
 
             if (retry < maxRetries && _vm.IsInRoom && FindMatchingLiveStream(peerId, targetNick) is { } stillLive)
             {
@@ -418,7 +437,7 @@ public sealed class InlineStreamViewItem : INotifyPropertyChanged, IDisposable
 
     private void RecycleBgraBufferLocked(byte[] buffer)
     {
-        if (Volatile.Read(ref _disposed) == 0 && _spareBgra.Count < 3)
+        if (Volatile.Read(ref _disposed) == 0 && _spareBgra.Count < 1)
             _spareBgra.Add(buffer);
     }
 
@@ -435,6 +454,7 @@ public sealed class InlineStreamViewItem : INotifyPropertyChanged, IDisposable
             _pending = null;
             _spareBgra.Clear();
         }
+        _h264Bitmap = null;
         _ = Task.Run(() =>
         {
             lock (_decoderLock)

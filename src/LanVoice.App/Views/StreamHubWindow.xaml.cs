@@ -23,7 +23,7 @@ public partial class StreamHubWindow : Window
     private readonly Stopwatch _fpsClock = Stopwatch.StartNew();
     private readonly object _decoderLock = new();
     private readonly object _frameLock = new();
-    private readonly List<byte[]> _spareBgra = new(3);
+    private readonly List<byte[]> _spareBgra = new(1);
     private CancellationTokenSource? _watchCts;
     private H264VideoDecoder? _h264Decoder;
     private int _decoderGeneration;
@@ -61,6 +61,14 @@ public partial class StreamHubWindow : Window
     {
         get => (ushort)GetValue(CurrentPeerIdProperty);
         private set => SetValue(CurrentPeerIdProperty, value);
+    }
+
+    public void SwitchOutputDevice(string? deviceId)
+    {
+        if (Volatile.Read(ref _closed) != 0)
+            return;
+        _audio.SwitchOutputDevice(deviceId);
+        UpdateAudioUi();
     }
 
     public void SwitchTo(ushort peerId)
@@ -141,11 +149,20 @@ public partial class StreamHubWindow : Window
                         CurrentPeerId = peerId;
                         continue;
                     }
+
+                    // Stream actually ended while we were retrying: auto-switch to another live stream if any.
+                    if (_vm.LiveStreams.FirstOrDefault(p => p.PeerId != peerId) is { } nextLive)
+                    {
+                        SwitchTo(nextLive.PeerId);
+                        return;
+                    }
                 }
 
                 if (generation == Volatile.Read(ref _generation))
                 {
-                    Overlay.Text = $"Не удалось открыть трансляцию:\n{ex.Message}";
+                    Overlay.Text = FindMatchingLiveStream(peerId, targetNick) == null
+                        ? "Трансляция завершена."
+                        : $"Не удалось открыть трансляцию:\n{ex.Message}";
                     Overlay.Visibility = Visibility.Visible;
                 }
                 return;
@@ -156,6 +173,14 @@ public partial class StreamHubWindow : Window
 
             if (receivedFrame)
                 retry = 0;
+
+            // Allow PeerStreamChanged on the UI dispatcher to update LiveStreams before deciding
+            // whether this was a transient drop vs intentional stream stop.
+            try { await Task.Delay(150, ct); }
+            catch (OperationCanceledException) { return; }
+
+            if (generation != Volatile.Read(ref _generation) || ct.IsCancellationRequested)
+                return;
 
             if (retry < maxRetries && _vm.IsInRoom && FindMatchingLiveStream(peerId, targetNick) is { } stillLive)
             {
@@ -439,7 +464,7 @@ public partial class StreamHubWindow : Window
 
     private void RecycleBgraBufferLocked(byte[] buffer)
     {
-        if (Volatile.Read(ref _closed) == 0 && _spareBgra.Count < 3)
+        if (Volatile.Read(ref _closed) == 0 && _spareBgra.Count < 1)
             _spareBgra.Add(buffer);
     }
 

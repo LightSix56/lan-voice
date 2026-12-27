@@ -7,7 +7,7 @@ namespace LanVoice.Core.Protocol;
 /// JPEG keeps only the newest picture, and H.264 preserves decode order with congestion recovery at keyframes.
 /// Audio always goes first, so video never starves sound.
 /// </summary>
-public sealed class MediaQueue
+public sealed class MediaQueue : IDisposable
 {
     private const int MaxH264Frames = 64;
 
@@ -21,6 +21,7 @@ public sealed class MediaQueue
     private int _signaled;
     private bool _awaitingH264Keyframe;
     private bool _completed;
+    private int _disposed;
 
     public MediaQueue(int maxAudioPackets = 50) => _maxAudioPackets = Math.Max(1, maxAudioPackets);
 
@@ -110,8 +111,23 @@ public sealed class MediaQueue
 
     private void Signal()
     {
+        if (Volatile.Read(ref _disposed) != 0)
+            return;
         if (Interlocked.Exchange(ref _signaled, 1) == 0)
-            _signal.Release();
+        {
+            try { _signal.Release(); }
+            catch (ObjectDisposedException) { }
+        }
+    }
+
+    public void Dispose()
+    {
+        Complete();
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            try { _signal.Dispose(); }
+            catch { }
+        }
     }
 
     public async IAsyncEnumerable<byte[]> ReadAllAsync([EnumeratorCancellation] CancellationToken ct = default)
