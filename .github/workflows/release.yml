@@ -1,0 +1,129 @@
+name: Auto Release LanVoice
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional explicit SemVer (e.g. 5.3.0). Leave empty to auto-increment."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Compute next SemVer version
+        id: ver
+        shell: pwsh
+        run: |
+          $manual = "${{ github.event.inputs.version }}".Trim().TrimStart('v', 'V')
+          if ($manual -match '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            $nextVersion = $manual
+          } else {
+            # Find highest existing SemVer git tag
+            $maxTag = [Version]::new(0, 0, 0)
+            foreach ($t in (git tag --list)) {
+              $clean = $t.Trim().TrimStart('v', 'V')
+              if ($clean -match '^(\d+)\.(\d+)(?:\.(\d+))?$') {
+                $maj = [int]$Matches[1]
+                $min = [int]$Matches[2]
+                $pat = if ($Matches[3]) { [int]$Matches[3] } else { 0 }
+                $v = [Version]::new($maj, $min, $pat)
+                if ($v -gt $maxTag) { $maxTag = $v }
+              }
+            }
+
+            # Read base floor version from LanVoice.App.csproj (if present)
+            $csprojVer = [Version]::new(0, 0, 0)
+            $csprojPath = "src/LanVoice.App/LanVoice.App.csproj"
+            if (Test-Path $csprojPath) {
+              $content = Get-Content $csprojPath -Raw
+              if ($content -match '<Version[^>]*>\s*(\d+)\.(\d+)(?:\.(\d+))?\s*</Version>') {
+                $maj = [int]$Matches[1]
+                $min = [int]$Matches[2]
+                $pat = if ($Matches[3]) { [int]$Matches[3] } else { 0 }
+                $csprojVer = [Version]::new($maj, $min, $pat)
+              }
+            }
+
+            if ($csprojVer -gt $maxTag) {
+              $nextVersion = "$($csprojVer.Major).$($csprojVer.Minor).$($csprojVer.Build)"
+            } else {
+              $nextVersion = "$($maxTag.Major).$($maxTag.Minor).$($maxTag.Build + 1)"
+            }
+          }
+
+          $tag = "v$nextVersion"
+          Write-Host "Resolved release version: $nextVersion (tag: $tag)"
+          "version=$nextVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Run core tests
+        shell: pwsh
+        run: dotnet test tests/LanVoice.Tests/LanVoice.Tests.csproj -c Release
+
+      - name: Publish single-file LanVoice.exe
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          dotnet publish src/LanVoice.App/LanVoice.App.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=true `
+            -p:DebugType=none `
+            -p:DebugSymbols=false `
+            -p:Version=$ver `
+            -o release-out
+
+          $exe = Join-Path "release-out" "LanVoice.exe"
+          if (-not (Test-Path $exe)) { throw "LanVoice.exe was not produced!" }
+          $hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  LanVoice.exe" | Out-File -FilePath "release-out/SHA256SUMS.txt" -Encoding ascii
+          Write-Host "Published LanVoice.exe ($ver), SHA-256: $hash"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $ver = "${{ steps.ver.outputs.version }}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if (-not (git rev-parse -q --verify "refs/tags/$tag" 2>$null)) {
+            git tag -a $tag -m "Release $tag"
+            git push origin $tag
+          }
+
+          gh release create $tag `
+            "release-out/LanVoice.exe" `
+            "release-out/SHA256SUMS.txt" `
+            --title "LanVoice $tag" `
+            --generate-notes `
+            --latest

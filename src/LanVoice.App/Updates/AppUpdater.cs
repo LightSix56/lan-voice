@@ -57,7 +57,7 @@ public static class AppUpdater
             if (ReleaseScanner.TryParseVersion(info, out var v))
                 return ReleaseScanner.FormatVersion(v);
             var asmVer = asm.GetName().Version;
-            return asmVer != null ? ReleaseScanner.FormatVersion(asmVer) : "4.5.0";
+            return asmVer != null ? ReleaseScanner.FormatVersion(asmVer) : "0.0.0";
         }
     }
 
