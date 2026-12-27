@@ -208,8 +208,9 @@ public sealed class ChatV3SessionTests : IAsyncLifetime
 
         await _host.EditChatAsync(q, "хост не может править чужое");
         await a.ToggleReactionAsync(q, "🔥");
+        await WaitUntil(() => hostUpd.Count == 2 && aUpd.Count == 2);
         await _host.ToggleReactionAsync(q, "🔥");
-        await WaitUntil(() => hostUpd.Count == 3);
+        await WaitUntil(() => hostUpd.Count == 3 && aUpd.Count == 3);
         Assert.Equal(2, hostUpd.Last().Reactions!.Single().PeerIds.Count);
         Assert.Equal("вопрос (исправлено)", hostUpd.Last().Text);
 
